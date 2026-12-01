@@ -61,7 +61,8 @@ import java.util.random.RandomGenerator;
 public final class ServerIndexUpdater implements AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(ServerIndexUpdater.class);
 
-    static final String CLIENT_NAME = "JEmuleServer";
+    /** Nickname of the index update sessions. */
+    public static final String CLIENT_NAME = "JEmuleServer";
     /** Words of the index offered to the servers, refreshed every hour. */
     static final int TOP_WORDS = 20_000;
     static final long WORDS_REFRESH = UpdateSchedule.HOUR;

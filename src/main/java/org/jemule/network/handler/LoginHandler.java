@@ -83,12 +83,28 @@ public class LoginHandler {
             context.getEventManager().broadcast(new ClientEvent(ClientEvent.LOGIN, clientIp.getHostAddress(), "ID:" + clientId, "Client logged in with ID " + clientId));
         }
 
+        // A client that logs in again gave its earlier session up: closed, unless it is another server's sessions
+        // (the relay and the index update open several sessions with one user hash)
+        if (!isServerSession(context, state)) {
+            int replaced = context.getRegistry().closeReplacedSessions(state);
+            if (replaced > 0) {
+                log.info("Client {} ({}) logged in again: {} earlier session(s) closed",
+                        HandlerUtils.sanitize(state.nickname()), clientIp.getHostAddress(), replaced);
+            }
+        }
+
         OutputStream finalOut = out;
         context.getRegistry().add(state, (p) -> {
             try {
                 p.write(finalOut, state.isZlibSupported());
             } catch (IOException e) {
                 log.error("Failed to send relayed packet to {}: {}", state.clientId(), e.getMessage());
+            }
+        }, () -> {
+            try {
+                context.disconnect();
+            } catch (IOException e) {
+                log.debug("Error closing the replaced session of {}: {}", state.clientId(), e.getMessage());
             }
         });
         NatCallbackService natCallbackService = context.getNatCallbackService();
@@ -136,6 +152,17 @@ public class LoginHandler {
             context.getServer().onClientLoggedIn(state);
         }
         context.getIpv6SourceService().afterLogin(context);
+    }
+
+    /**
+     * Whether the login is a session of another eD2K server (a known server or the relay server), or of a JEmuleServer
+     * relay or index update, which keep several sessions with one user hash.
+     */
+    static boolean isServerSession(ClientContext context, ClientState state) {
+        String nick = state.nickname();
+        return org.jemule.network.ServerRelay.CLIENT_NAME.equals(nick)
+                || org.jemule.network.ServerIndexUpdater.CLIENT_NAME.equals(nick)
+                || context.isFromServer();
     }
 
     /**

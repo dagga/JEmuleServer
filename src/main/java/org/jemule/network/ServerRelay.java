@@ -55,7 +55,8 @@ import java.util.function.Supplier;
  */
 public final class ServerRelay implements AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(ServerRelay.class);
-    static final String CLIENT_NAME = "JEmuleServer relay";
+    /** Nickname of the relay sessions; they share one user hash. */
+    public static final String CLIENT_NAME = "JEmuleServer relay";
     /** Searches played on the relay server at the same time: one session each. */
     static final int SESSIONS = 4;
     /**
