@@ -9,6 +9,8 @@ import java.util.function.Consumer;
 public class ClientRegistry {
     private final ConcurrentHashMap<Integer, ClientState> connections = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Integer, Consumer<Packet>> messengers = new ConcurrentHashMap<>();
+    /** Closes a connection from another thread: see {@link #closeReplacedSessions}. */
+    private final ConcurrentHashMap<Integer, Runnable> closers = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, Set<Integer>> clientIdIndex = new ConcurrentHashMap<>();
     /** The clients refused by nickname or for publishing made-up hashes (not the IP filter). */
     private final ClientBans clientBans = new ClientBans();
@@ -53,14 +55,58 @@ public class ClientRegistry {
     }
 
     public void add(ClientState s, Consumer<Packet> messenger) {
+        add(s, messenger, null);
+    }
+
+    /**
+     * Registers a logged-in client.
+     *
+     * @param closer closes the client's connection from another thread, for {@link #closeReplacedSessions}; null
+     *               when it cannot be closed that way
+     */
+    public void add(ClientState s, Consumer<Packet> messenger, Runnable closer) {
         connections.put(s.connectionId(), s);
         if (messenger != null) messengers.put(s.connectionId(), messenger);
+        if (closer != null) closers.put(s.connectionId(), closer);
         clientIdIndex.computeIfAbsent(s.clientId(), k -> ConcurrentHashMap.newKeySet()).add(s.connectionId());
+    }
+
+    /**
+     * Closes the earlier sessions of the client that logs in with {@code fresh}: the sessions from the same IP with
+     * the same user hash. An eMule client has one connection to its server, so a new login means that it gave the
+     * old one up; a client behind a NAT that forgets its connections would otherwise pile up sessions that the
+     * server keeps open (its heartbeats are still acknowledged) until the client's host goes offline.
+     *
+     * @return the number of sessions closed; each one leaves the registry when its connection thread ends
+     */
+    public int closeReplacedSessions(ClientState fresh) {
+        if (isBlank(fresh.userHash())) return 0;
+        int closed = 0;
+        for (ClientState old : connections.values()) {
+            if (old.connectionId() == fresh.connectionId() || !old.address().equals(fresh.address())
+                    || !java.util.Arrays.equals(old.userHash(), fresh.userHash())) {
+                continue;
+            }
+            Runnable closer = closers.remove(old.connectionId());
+            if (closer != null) {
+                closer.run();
+                closed++;
+            }
+        }
+        return closed;
+    }
+
+    private static boolean isBlank(byte[] hash) {
+        for (byte b : hash) {
+            if (b != 0) return false;
+        }
+        return true;
     }
 
     public void remove(ClientState s) {
         connections.remove(s.connectionId());
         messengers.remove(s.connectionId());
+        closers.remove(s.connectionId());
         Set<Integer> set = clientIdIndex.get(s.clientId());
         if (set != null) {
             set.remove(s.connectionId());
