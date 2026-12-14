@@ -205,6 +205,7 @@ public final class CrossServerCallback {
     private long prunedAt;
     private final Map<Outcome, AtomicLong> outcomes = new EnumMap<>(Outcome.class);
     private final AtomicLong answers = new AtomicLong();
+    private final AtomicLong wakesWithHash = new AtomicLong();
 
     CrossServerCallback(NatCallbackService service, Predicate<InetAddress> blocked, LongSupplier clock) {
         this.service = service;
@@ -226,7 +227,16 @@ public final class CrossServerCallback {
      * @param socket   the server socket it reached, which the answer leaves from
      */
     public Outcome onRequest(long targetId, int crypt, InetAddress from, int port, DatagramSocket socket) {
-        Outcome outcome = admit(targetId, crypt, from, port, socket);
+        return onRequest(targetId, crypt, null, from, port, socket);
+    }
+
+    /**
+     * {@link #onRequest(long, int, InetAddress, int, DatagramSocket)} with the requester's user hash, sent after the
+     * crypt byte (JEmuleServer#154), null if absent.
+     */
+    public Outcome onRequest(long targetId, int crypt, byte[] requesterHash, InetAddress from, int port,
+                             DatagramSocket socket) {
+        Outcome outcome = admit(targetId, crypt, requesterHash, from, port, socket);
         outcomes.get(outcome).incrementAndGet();
         if (outcome == Outcome.WOKEN || outcome == Outcome.WOKEN_WITHOUT_ANSWER) {
             log.debug("Cross-server NAT callback: {}:{} woke {} ({})", from.getHostAddress(), port, targetId, outcome);
@@ -237,7 +247,8 @@ public final class CrossServerCallback {
         return outcome;
     }
 
-    private Outcome admit(long targetId, int crypt, InetAddress from, int port, DatagramSocket socket) {
+    private Outcome admit(long targetId, int crypt, byte[] requesterHash, InetAddress from, int port,
+                          DatagramSocket socket) {
         if (!(from instanceof Inet4Address) || port < 1 || port > 0xFFFF) return Outcome.NOT_IPV4;
         if (blocked.test(from)) return Outcome.BLOCKED;
         // Not refused when a client is logged in here from the same address (eNode-go does): two clients behind one
@@ -268,9 +279,10 @@ public final class CrossServerCallback {
             answered = (target.client.serverCaps() & ClientState.SRVCAP_HOLEPUNCH_EXTENSION) != 0;
             if (!cryptCompatible(answered, crypt, targetCrypt)) return Outcome.CRYPT_MISMATCH;
             long requesterIp = ClientState.ipToLong(from);
-            // The wake carries the requester's crypt options as it sent them, requester ID 0 and no hash: for a
-            // Lugdunum-only target exactly the same-server notice without a hash (NatCallbackService#notice)
-            wake = answered ? wake(requesterIp, port, crypt)
+            // The wake carries the requester's crypt options as it sent them and requester ID 0. An extension
+            // target also gets the requester's hash when it sent one, to key its punches; a Lugdunum-only target
+            // gets exactly the same-server notice without a hash (NatCallbackService#notice)
+            wake = answered ? wake(requesterIp, port, crypt, requesterHash, targetCrypt)
                     : NatCallbackService.notice(requesterIp, port, 0, crypt, null, targetCrypt);
             if (wake == null) return Outcome.CRYPT_MISMATCH;
             Key key = new Key(requester, targetId);
@@ -284,6 +296,7 @@ public final class CrossServerCallback {
                 inFlight.put(key, new Pending(requester, target, crypt, socket, now + KEEPALIVE_WAIT_MS));
             }
         }
+        if (wake.length > 11) wakesWithHash.incrementAndGet();
         deliverWake(target, wake);
         return answered ? Outcome.WOKEN : Outcome.WOKEN_WITHOUT_ANSWER;
     }
@@ -383,7 +396,26 @@ public final class CrossServerCallback {
                 new Packet(Packet.PROTOCOL_ED2K, NatOpcodes.OP_NAT_CALLBACKREQUESTED, wake));
     }
 
-    /** The wake to an extension target: {@code <requester IP 4><requester UDP port 2><0 4><crypt 1>}. */
+    /**
+     * The wake to an extension target, laid out as the same-server forward ({@link NatCallbackService#notice}):
+     * {@code <requester IP 4><requester UDP port 2><0 4><crypt 1><user hash 16>} with 0x80 set in {@code crypt} when
+     * the requester sent its hash, both sides support the crypt layer and one asks for it (aMule and eMuleQt read the
+     * hash from 27 bytes on). Otherwise {@link #wake(long, int, int)}: a pair accepted without the hash is not refused.
+     */
+    static byte[] wake(long requesterIp, int port, int crypt, byte[] requesterHash, int targetCrypt) {
+        if (requesterHash != null && requesterHash.length == 16 && !isZero(requesterHash)) {
+            byte[] withHash = NatCallbackService.notice(requesterIp, port, 0, crypt, requesterHash, targetCrypt);
+            if (withHash != null && withHash.length > 11) return withHash;
+        }
+        return wake(requesterIp, port, crypt);
+    }
+
+    private static boolean isZero(byte[] hash) {
+        for (byte b : hash) if (b != 0) return false;
+        return true;
+    }
+
+    /** The wake to an extension target without the requester's hash: {@code <requester IP 4><UDP port 2><0 4><crypt 1>}. */
     static byte[] wake(long requesterIp, int port, int crypt) {
         return ByteBuffer.allocate(11).order(ByteOrder.LITTLE_ENDIAN)
                 .putInt((int) requesterIp).putShort((short) port).putInt(0).put((byte) (crypt & 0x07)).array();
@@ -474,6 +506,11 @@ public final class CrossServerCallback {
     /** Answers given to requesters, resends not counted. */
     public long answers() {
         return answers.get();
+    }
+
+    /** Wakes that carried the requester's user hash (JEmuleServer#154). */
+    public long wakesWithHash() {
+        return wakesWithHash.get();
     }
 
     /** Requests waiting for the target's 0x9F or being answered. */

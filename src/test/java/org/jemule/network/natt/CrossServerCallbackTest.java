@@ -16,6 +16,7 @@ import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -401,5 +402,104 @@ class CrossServerCallbackTest {
         assertEquals(NatCallbackService.Outcome.FOREIGN_WOKEN, ask(requesterIp, 4672, TARGET_ID, -1));
         assertEquals(1, tcp.size());
         assertEquals(0, tcp.getFirst().packet().data()[10], "absent crypt byte: none");
+    }
+
+    // ---- the requester's user hash (#154)
+
+    static final byte[] REQUESTER_HASH = hash(0x5A);
+    static final int REQUIRE = ClientState.SRVCAP_SUPPORTCRYPT | ClientState.SRVCAP_REQUESTCRYPT
+            | ClientState.SRVCAP_REQUIRECRYPT;
+
+    /** The request with the requester's hash after the crypt byte, as aMule and eMuleQt would send it. */
+    static byte[] requestWithHash(long targetId, int crypt, byte[] userHash) {
+        return ByteBuffer.allocate(25).order(ByteOrder.LITTLE_ENDIAN).putInt((int) targetId).putInt(0)
+                .put((byte) crypt).put(userHash).array();
+    }
+
+    NatCallbackService.Outcome askWithHash(long targetId, int crypt, byte[] userHash) {
+        return service.handleCallbackRequest(requestWithHash(targetId, crypt, userHash), requesterIp, 4672, true,
+                obfuscationPort);
+    }
+
+    @Test
+    void theRequestersHashGoesToAnExtensionTargetThatRequiresObfuscation() throws Exception {
+        login(InetAddress.getByName("198.51.100.70"), 30, hash(0x33), EXTENSION | REQUIRE);
+        assertEquals(NatCallbackService.Outcome.FOREIGN_WOKEN, askWithHash(30, 0x07, REQUESTER_HASH));
+
+        // The layout and the rule of the same-server notice: 27 bytes, 0x80 in the crypt byte, the requester's hash
+        List<Packet> wakes = wakes(30);
+        assertEquals(1, wakes.size());
+        byte[] body = wakes.getFirst().data();
+        assertEquals(27, body.length);
+        ByteBuffer w = ByteBuffer.wrap(body).order(ByteOrder.LITTLE_ENDIAN);
+        assertEquals((int) ClientState.ipToLong(requesterIp), w.getInt());
+        assertEquals(4672, Short.toUnsignedInt(w.getShort()));
+        assertEquals(0, w.getInt(), "requester ID 0: still a cross-server wake");
+        assertEquals(0x87, w.get() & 0xFF, "the requester's options, with 0x80: the hash follows");
+        assertArrayEquals(REQUESTER_HASH, Arrays.copyOfRange(body, 11, 27));
+        assertArrayEquals(NatCallbackService.notice(ClientState.ipToLong(requesterIp), 4672, 0, 0x07, REQUESTER_HASH,
+                REQUIRE >> 9), body, "built as the same-server notice");
+        assertEquals(1L, crossServerStats().get("wakes_with_hash"));
+    }
+
+    @Test
+    void theHashAlsoGoesInAUdpWake() throws Exception {
+        byte[] own = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putInt(99).putInt((int) TARGET_ID).array();
+        service.handleCallbackRequest(own, targetIp, 52000, true, obfuscationPort);
+        udp.clear();
+        tcp.clear();
+        assertEquals(NatCallbackService.Outcome.FOREIGN_WOKEN, askWithHash(TARGET_ID, 0x03, REQUESTER_HASH));
+        assertTrue(tcp.isEmpty());
+        byte[] datagram = udp.getFirst().datagram();
+        assertEquals(2 + 27, datagram.length);
+        assertEquals(0x83, datagram[2 + 10] & 0xFF);
+        assertArrayEquals(REQUESTER_HASH, Arrays.copyOfRange(datagram, 2 + 11, 2 + 27));
+    }
+
+    @Test
+    void withoutTheLayerToUseTheWakeStaysAsBefore() throws Exception {
+        // Both only support the crypt layer, nobody asks for it: no hash, as the same-server notice
+        assertEquals(NatCallbackService.Outcome.FOREIGN_WOKEN, askWithHash(TARGET_ID, 0x01, REQUESTER_HASH));
+        assertArrayEquals(CrossServerCallback.wake(ClientState.ipToLong(requesterIp), 4672, 0x01),
+                wakes(TARGET_ID).getFirst().data());
+
+        // The requester requires the layer without asking for it, the target only supports it: accepted today
+        // without the hash, so it is not refused now
+        login(InetAddress.getByName("198.51.100.71"), 31, hash(0x34), EXTENSION | ClientState.SRVCAP_SUPPORTCRYPT);
+        assertEquals(NatCallbackService.Outcome.FOREIGN_WOKEN, askWithHash(31, 0x05, REQUESTER_HASH));
+        assertArrayEquals(CrossServerCallback.wake(ClientState.ipToLong(requesterIp), 4672, 0x05),
+                wakes(31).getFirst().data());
+
+        // A hash of zeros is no hash
+        login(InetAddress.getByName("198.51.100.72"), 32, hash(0x35), EXTENSION | REQUIRE);
+        assertEquals(NatCallbackService.Outcome.FOREIGN_WOKEN, askWithHash(32, 0x07, new byte[16]));
+        assertEquals(11, wakes(32).getFirst().data().length);
+        assertEquals(0L, crossServerStats().get("wakes_with_hash"));
+    }
+
+    @Test
+    void aLugdunumOnlyTargetNeverGetsTheHash() throws Exception {
+        login(InetAddress.getByName("198.51.100.73"), 33, hash(0x36),
+                ClientState.SRVCAP_NATTRAVERSAL | ClientState.SRVCAP_SUPPORTCRYPT | ClientState.SRVCAP_REQUESTCRYPT);
+        assertEquals(NatCallbackService.Outcome.FOREIGN_WOKEN, askWithHash(33, 0x03, REQUESTER_HASH));
+        assertEquals(11, wakes(33).getFirst().data().length, "its bytes stay as now");
+    }
+
+    @Test
+    void theHashIsReadOnlyFromTwentyFiveBytesAndBytesBeyondAreIgnored() {
+        byte[] shortRequest = Arrays.copyOf(requestWithHash(TARGET_ID, 0x03, REQUESTER_HASH), 24);
+        assertEquals(NatCallbackService.Outcome.FOREIGN_WOKEN,
+                service.handleCallbackRequest(shortRequest, requesterIp, 4672, true, obfuscationPort));
+        assertEquals(11, tcp.getLast().packet().data().length, "24 bytes: no hash");
+
+        byte[] longer = Arrays.copyOf(requestWithHash(TARGET_ID, 0x03, REQUESTER_HASH), 40);
+        assertEquals(NatCallbackService.Outcome.FOREIGN_WOKEN,
+                service.handleCallbackRequest(longer, requesterIp, 4673, true, obfuscationPort));
+        assertArrayEquals(REQUESTER_HASH, Arrays.copyOfRange(tcp.getLast().packet().data(), 11, 27));
+    }
+
+    @SuppressWarnings("unchecked")
+    Map<String, Long> crossServerStats() {
+        return (Map<String, Long>) service.stats().get("crossServer");
     }
 }

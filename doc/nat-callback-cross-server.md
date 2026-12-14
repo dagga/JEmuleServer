@@ -39,8 +39,8 @@ octet in the lowest byte).
 |---|---|
 | Announce | `0x100000` `SRV_UDPFLG_FOREIGN_NAT_CALLBACK` in the UDP flags of every status reply (`OP_GLOBSERVSTATRES`, plain and obfuscated, to clients and servers), of `OP_SERVER_DESC_RES`, and in `ST_UDPFLAGS` of `OP_SERVERIDENT` at login |
 | Key | the status reply gives the requester this server's UDP key for its address, `IPObfuscate(secret, requester IP)` |
-| Request, requester to this server, UDP | `0xA6` `OP_NAT_CALLBACKREQUEST` `<target ID 4><0 4>[<crypt 1>]`, server-key obfuscated, to the obfuscation UDP port (TCP + 12). Requester ID 0 marks it foreign. `crypt` is the requester's `(CT_SERVER_FLAGS >> 9) & 7`; absent means 0 (aMule always sends it). The datagram's source is the requester's endpoint |
-| Wake, this server to the target | TCP `0x37` `OP_NAT_CALLBACKREQUESTED` `<requester IP 4><requester UDP port 2><0 4><crypt 1>`, 11 bytes, never a hash (the server does not know the requester's), `crypt` as the requester sent it; or the same body in UDP `0xA7` to the endpoint of the target's own `0xA6` when that one is less than 20 s old, as for a same-server notice. No `0x61` ever follows a wake with requester ID 0 |
+| Request, requester to this server, UDP | `0xA6` `OP_NAT_CALLBACKREQUEST` `<target ID 4><0 4>[<crypt 1>[<user hash 16>]]`, server-key obfuscated, to the obfuscation UDP port (TCP + 12). Requester ID 0 marks it foreign. `crypt` is the requester's `(CT_SERVER_FLAGS >> 9) & 7`; absent means 0 (aMule always sends it). The requester's user hash after it is optional (#154, ed2k-server#68, eNode-go#4); a request without it works as before. The datagram's source is the requester's endpoint |
+| Wake, this server to the target | TCP `0x37` `OP_NAT_CALLBACKREQUESTED` `<requester IP 4><requester UDP port 2><0 4><crypt 1>`, 11 bytes, `crypt` as the requester sent it. To an extension target, when the request carried the requester's hash, both sides support the crypt layer and one asks for it, the layout and the rule of the same-server notice: `<requester IP 4><requester UDP port 2><0 4><crypt 1><requester hash 16>`, 27 bytes, with `0x80` set in `crypt`, so that the target keys its punches with the hash (without it, a target that requires obfuscation sends none). A Lugdunum-only target never gets the hash. The same body goes in UDP `0xA7` to the endpoint of the target's own `0xA6` when that one is less than 20 s old, as for a same-server notice. No `0x61` ever follows a wake with requester ID 0 |
 | Target's endpoint, target to this server, UDP | `0x9F` `OP_NATT_KEEPALIVE` `<user hash 16>`, from the login IP; its source is the target's public UDP endpoint |
 | Answer, this server to the requester, UDP | `0xA7` `OP_NAT_CALLBACKREQUESTED_UDP` `<target IP 4><target UDP port 2><target ID 4><crypt 1><target hash 16>`, always exactly 27 bytes, obfuscated with the requester's key, sent from the port the request arrived on to the requester's endpoint. `crypt` is the target's options, with `0x80` when both sides support the crypt layer and one asks for it. Sent on the target's first `0x9F` after the wake, or after 3 s with the endpoint the server already has; resent at +1.2 s and +3 s (the requester takes the first copy) |
 
@@ -135,7 +135,10 @@ default:
   per-target and server-wide limits above, bounded state, silent refusals;
 - crypt rule (ed2k-server 0.9.87, eNode-go): with an answer, refused only when one side requires the crypt layer and
   the other does not support it; for a Lugdunum-only target, which dials without the requester's hash, refused when
-  either side requires it.
+  either side requires it;
+- the requester's hash (#154): read after the crypt byte when the request has 25 bytes or more, and put in the wake
+  of an extension target as above; the crypt rule is unchanged, and a wake that cannot carry the hash goes out as
+  before. The counter `wakes_with_hash` of the `crossServer` statistics counts these wakes.
 
 Code: `org.jemule.network.natt`. `NatCallbackService` (#115: sessions of the clients that opted in, keepalive
 table, same-server callback) hands a request with requester ID 0 to `CrossServerCallback` from

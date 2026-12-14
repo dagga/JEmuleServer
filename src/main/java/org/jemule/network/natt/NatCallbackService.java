@@ -29,6 +29,7 @@ import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
@@ -59,8 +60,8 @@ import java.util.function.Predicate;
  *   the server is open). The target punches the requester's endpoint; the requester gets no answer (aMule then sends
  *   the reverse 0xA6, which brings it the target's endpoint).</li>
  * </ol>
- * Requester ID 0 marks the cross-server form, served by {@link CrossServerCallback} when natCallbackCrossServer is on
- * ({@link #handleForeignRequest}); a same-server notice never carries it, since LowIDs start at 1. Only IPv4 endpoints are handed out: a client logged in over IPv6 can neither ask (its
+ * Requester ID 0 marks the cross-server form, {@code <target ID 4><0 4>[<crypt 1>[<user hash 16>]]}, served by
+ * {@link CrossServerCallback} when natCallbackCrossServer is on ({@link #handleForeignRequest}); a same-server notice never carries it, since LowIDs start at 1. Only IPv4 endpoints are handed out: a client logged in over IPv6 can neither ask (its
  * datagrams never match its login IPv4) nor be answered by UDP.
  * Every refusal is silent, as on eserver: a requester cannot tell an unknown target from a lost datagram.
  * <p>
@@ -628,15 +629,19 @@ public final class NatCallbackService {
     }
 
     /**
-     * Requester ID 0: {@code <target ID 4><0 4>[<crypt 1>]} from a client logged in to another server (cross-server
-     * NAT callback, ed2k-server 0.9.86; aMule master a6d6290be0, docs/NAT_T_Protocol.md). {@code payload} is the whole
-     * request, {@code ip:port} its source, already known to be obfuscated. Dropped unless natCallbackCrossServer is
-     * on, then served by {@link CrossServerCallback}.
+     * Requester ID 0: {@code <target ID 4><0 4>[<crypt 1>[<user hash 16>]]} from a client logged in to another server
+     * (cross-server NAT callback, ed2k-server 0.9.86; aMule master a6d6290be0, docs/NAT_T_Protocol.md). The requester's
+     * user hash after the crypt byte (JEmuleServer#154, ed2k-server#68, eNode-go#4) goes to a target with the
+     * extension, which keys its punches with it: without it, a target that requires obfuscation cannot punch at all.
+     * {@code payload} is the whole request, {@code ip:port} its source, already known to be obfuscated. Dropped unless
+     * natCallbackCrossServer is on, then served by {@link CrossServerCallback}.
      */
     Outcome handleForeignRequest(long targetId, byte[] payload, InetAddress ip, int port, DatagramSocket socket) {
         if (!crossServerEnabled.getAsBoolean()) return Outcome.FOREIGN_UNSUPPORTED;
         int crypt = payload.length > 8 ? payload[8] & 0x07 : 0; // absent: none, as on ed2k-server
-        return crossServer.onRequest(targetId, crypt, ip, port, socket).woken()
+        byte[] requesterHash = payload.length >= 9 + HASH_LENGTH
+                ? Arrays.copyOfRange(payload, 9, 9 + HASH_LENGTH) : null; // absent: the wake as before
+        return crossServer.onRequest(targetId, crypt, requesterHash, ip, port, socket).woken()
                 ? Outcome.FOREIGN_WOKEN : Outcome.FOREIGN_REFUSED;
     }
 
@@ -707,6 +712,7 @@ public final class NatCallbackService {
             foreign.put(outcome.name().toLowerCase(java.util.Locale.ROOT), crossServer.count(outcome));
         }
         foreign.put("answers", crossServer.answers());
+        foreign.put("wakes_with_hash", crossServer.wakesWithHash());
         stats.put("crossServer", foreign);
         return stats;
     }
