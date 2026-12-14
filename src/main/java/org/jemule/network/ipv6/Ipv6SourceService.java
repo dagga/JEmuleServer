@@ -35,6 +35,9 @@ import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 
 /**
@@ -49,8 +52,9 @@ import java.util.function.Predicate;
  *   no reply. aMule sends an address nothing proved yet only this way, to a server announcing the probe;</li>
  *   <li>the server dials the address back on the client's login TCP port with the HighID test
  *   ({@link FirewallChecker}: the OP_HELLOANSWER must carry the user hash that logged in), off the client's thread,
- *   at most {@link Ipv6Session#MAX_DIALS} times per connection, and sends the verdict in ST_IPV6_STATUS {@code 0xAB}
- *   of a new OP_SERVERIDENT;</li>
+ *   at most {@link Ipv6Session#MAX_DIALS} times in a burst, then once every {@link Ipv6Session#DIAL_REFILL_MS}, and
+ *   sends the verdict in ST_IPV6_STATUS {@code 0xAB} of a new OP_SERVERIDENT. An address announced while every dial
+ *   is spent is held ({@code 0x01}) and dialled by a timer once a dial comes back;</li>
  *   <li>a reached address is published in OP_FOUNDSOURCES / OP_FOUNDSOURCES_OBFU as a record whose ID is
  *   {@link #SENTINEL_ID} {@code 0xFFFFFFFF}, followed by the 16 bytes of the address after every other field:
  *   {@code <ID 4><port 2>[<crypt options 1>[<user hash 16>]]<IPv6 16>} (aMule ParseServerSourceRecord).</li>
@@ -76,6 +80,24 @@ public class Ipv6SourceService {
         boolean reached(ClientContext context, InetAddress address, int port, byte[] userHash, int timeoutMs);
     }
 
+    /** Runs a task after a delay: the dial of an address held at the cap, once a dial comes back. */
+    @FunctionalInterface
+    public interface Timer {
+        void schedule(Runnable task, long delayMs);
+    }
+
+    /** The scheduler of the held addresses, started with the first one. */
+    private static final class Refills {
+        static final ScheduledExecutorService SCHEDULER = ServerThreads.maintenanceScheduler("ipv6-dial-refill");
+    }
+
+    /** A thread of the maintenance tier. */
+    public static final Timer MAINTENANCE_TIMER = (task, delayMs) ->
+            Refills.SCHEDULER.schedule(task, delayMs, TimeUnit.MILLISECONDS);
+
+    /** A monotonic clock in milliseconds: a change of the system time gives no dial back. */
+    public static final LongSupplier MONOTONIC_MS = () -> System.nanoTime() / 1_000_000L;
+
     /** The HighID test of the login on the IPv6 address: OP_HELLO, and the user hash of the OP_HELLOANSWER. */
     public static final Dialer FIREWALL_CHECKER = Ipv6SourceService::dialWithFirewallChecker;
 
@@ -85,10 +107,18 @@ public class Ipv6SourceService {
 
     private final Predicate<byte[]> usable;
     private final Dialer dialer;
+    private final LongSupplier clock;
+    private final Timer timer;
 
     public Ipv6SourceService(Predicate<byte[]> usable, Dialer dialer) {
+        this(usable, dialer, MONOTONIC_MS, MAINTENANCE_TIMER);
+    }
+
+    public Ipv6SourceService(Predicate<byte[]> usable, Dialer dialer, LongSupplier clock, Timer timer) {
         this.usable = usable;
         this.dialer = dialer;
+        this.clock = clock;
+        this.timer = timer;
     }
 
     /** Whether the server speaks the extension: {@code ipv6Sources}, on a JVM with IPv6. */
@@ -114,7 +144,7 @@ public class Ipv6SourceService {
         ClientState state = context.getState();
         byte[] tag = state.ipv6().takeLoginTag();
         if (tag == null || !enabled(context.getConfig())) return;
-        state.ipv6().announce(tag, usable);
+        state.ipv6().announce(tag, usable, clock.getAsLong());
     }
 
     /** Starts the dial-back of the login's address, once the login answers are sent. */
@@ -126,12 +156,14 @@ public class Ipv6SourceService {
      * OP_IPV6_UPDATE {@code <IPv6 16>}: no reply of its own; a new address is dialled back as at login. aMule reads
      * ST_IPV6_STATUS from every OP_SERVERIDENT, so one goes out with {@code 0x01} as the dial starts, then one with
      * the verdict: a client that only announces its address here (aMule's default, to a server that probes) learns
-     * that the dial runs, and a client changing a reached address does not keep reading the old {@code 0x07}.
+     * that the dial runs, and a client changing a reached address does not keep reading the old {@code 0x07}. An
+     * address announced while every dial is spent is held with {@code 0x01}: a timer dials it once a dial comes back,
+     * since aMule sends the same address again only when its pinhole opens after a failed test.
      */
     public void onUpdate(ClientContext context, byte[] data) {
         if (!enabled(context.getConfig())) return;
         ClientState state = context.getState();
-        Ipv6Session.Action action = state.ipv6().announce(data, usable);
+        Ipv6Session.Action action = state.ipv6().announce(data, usable, clock.getAsLong());
         log.debug("OP_IPV6_UPDATE from client {}: {}", state.clientId(), action);
         switch (action) {
             case DIAL -> {
@@ -141,6 +173,31 @@ public class Ipv6SourceService {
             case REPORT -> report(context);
             case NONE -> { }
         }
+        waitForRefill(context, state);
+    }
+
+    /** Arms the timer of an address held at the cap, unless none is held or a timer is armed already. */
+    private void waitForRefill(ClientContext context, ClientState state) {
+        long delayMs = state.ipv6().armRefillTimer(clock.getAsLong());
+        if (delayMs < 0) return;
+        log.debug("IPv6 address of client {} held until a dial comes back, in {} s", state.clientId(),
+                delayMs / 1000);
+        timer.schedule(() -> {
+            try {
+                onRefill(context, state);
+            } catch (RuntimeException e) {
+                log.warn("IPv6 dial of client {} after a refill failed: {}", state.clientId(), e.getMessage());
+            }
+        }, delayMs);
+    }
+
+    /** A dial came back: the held address is dialled, unless the client left or announced something else. */
+    private void onRefill(ClientContext context, ClientState state) {
+        state.ipv6().refillTimerFired();
+        if (context.getState() != state || !context.getRegistry().isConnected(state)) return;
+        // Still 0x01 for the client: the verdict follows the dial
+        if (state.ipv6().releaseHeld(clock.getAsLong())) startDial(context);
+        else waitForRefill(context, state);
     }
 
     /** ST_IPV6_STATUS for OP_SERVERIDENT, null when the client holds no address (no tag then). */
@@ -187,7 +244,7 @@ public class Ipv6SourceService {
 
     private void startDial(ClientContext context) {
         ClientState state = context.getState();
-        Ipv6Session.Dial dial = state.ipv6().dialTarget();
+        Ipv6Session.Dial dial = state.ipv6().dialTarget(clock.getAsLong());
         if (dial == null) return;
         InetAddress address;
         try {

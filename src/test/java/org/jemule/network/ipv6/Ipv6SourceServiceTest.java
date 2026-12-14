@@ -162,8 +162,8 @@ class Ipv6SourceServiceTest {
 
     /** A client whose IPv6 address the dial-back reached (or not). */
     static ClientState withAddress(ClientState s, byte[] address, boolean reached) {
-        assertEquals(Ipv6Session.Action.DIAL, s.ipv6().announce(address, a -> true));
-        Ipv6Session.Dial dial = s.ipv6().dialTarget();
+        assertEquals(Ipv6Session.Action.DIAL, s.ipv6().announce(address, a -> true, 0));
+        Ipv6Session.Dial dial = s.ipv6().dialTarget(0);
         assertTrue(s.ipv6().conclude(dial.generation(), reached));
         return s;
     }
@@ -178,21 +178,21 @@ class Ipv6SourceServiceTest {
     void anAddressIsHeldThenReachedOrNot() {
         Ipv6Session s = new Ipv6Session();
         assertEquals(0, s.status(), "no address: no tag");
-        assertEquals(Ipv6Session.Action.DIAL, s.announce(ADDRESS, Ipv6SourceService::isGlobalUnicast));
+        assertEquals(Ipv6Session.Action.DIAL, s.announce(ADDRESS, Ipv6SourceService::isGlobalUnicast, 0));
         assertTrue(s.readsRecords());
         assertEquals(0x01, s.status(), "held, the dial runs");
         assertNull(s.publishedAddress(), "not published before the dial");
-        Ipv6Session.Dial dial = s.dialTarget();
+        Ipv6Session.Dial dial = s.dialTarget(0);
         assertArrayEquals(ADDRESS, dial.address());
-        assertNull(s.dialTarget(), "one dial");
+        assertNull(s.dialTarget(0), "one dial");
         assertTrue(s.conclude(dial.generation(), true));
         assertEquals(0x07, s.status(), "held, reachable, probed");
         assertArrayEquals(ADDRESS, s.publishedAddress());
 
-        assertEquals(Ipv6Session.Action.NONE, s.announce(ADDRESS, a -> true), "the same address keeps its verdict");
-        assertEquals(Ipv6Session.Action.DIAL, s.announce(OTHER_ADDRESS, a -> true));
+        assertEquals(Ipv6Session.Action.NONE, s.announce(ADDRESS, a -> true, 0), "the same address keeps its verdict");
+        assertEquals(Ipv6Session.Action.DIAL, s.announce(OTHER_ADDRESS, a -> true, 0));
         assertNull(s.publishedAddress(), "a new address is held back until its own dial");
-        Ipv6Session.Dial second = s.dialTarget();
+        Ipv6Session.Dial second = s.dialTarget(0);
         assertFalse(s.conclude(dial.generation(), true), "a stale verdict is ignored");
         assertTrue(s.conclude(second.generation(), false));
         assertEquals(0x05, s.status(), "held, probed, not reachable");
@@ -202,18 +202,18 @@ class Ipv6SourceServiceTest {
     @Test
     void zerosWithdrawAndUnusableAddressesAreNotHeld() {
         Ipv6Session s = new Ipv6Session();
-        assertEquals(Ipv6Session.Action.NONE, s.announce(new byte[15], a -> true), "not 16 bytes");
+        assertEquals(Ipv6Session.Action.NONE, s.announce(new byte[15], a -> true, 0), "not 16 bytes");
         assertFalse(s.readsRecords());
         byte[] linkLocal = hash("fe800000000000000000000000000001");
-        assertEquals(Ipv6Session.Action.NONE, s.announce(linkLocal, Ipv6SourceService::isGlobalUnicast));
+        assertEquals(Ipv6Session.Action.NONE, s.announce(linkLocal, Ipv6SourceService::isGlobalUnicast, 0));
         assertTrue(s.readsRecords(), "any address tells that the client reads the records");
         assertEquals(0, s.status(), "but an unusable one is not held");
 
-        assertEquals(Ipv6Session.Action.DIAL, s.announce(ADDRESS, a -> true));
-        assertEquals(Ipv6Session.Action.REPORT, s.announce(new byte[16], a -> true));
+        assertEquals(Ipv6Session.Action.DIAL, s.announce(ADDRESS, a -> true, 0));
+        assertEquals(Ipv6Session.Action.REPORT, s.announce(new byte[16], a -> true, 0));
         assertFalse(s.readsRecords(), "zeros withdraw the address and the records");
         assertEquals(0, s.status());
-        assertNull(s.dialTarget(), "the pending dial is dropped");
+        assertNull(s.dialTarget(0), "the pending dial is dropped");
     }
 
     @Test
@@ -227,23 +227,177 @@ class Ipv6SourceServiceTest {
         }
     }
 
-    @Test
-    void atMostFourDialsPerConnectionAndAFailedAddressIsDialledAgain() {
+    /** Four dials at {@code now}, the last address not reached: every dial is spent. */
+    static Ipv6Session spent(long now) {
         Ipv6Session s = new Ipv6Session();
-        s.announce(ADDRESS, a -> true);
-        s.conclude(s.dialTarget().generation(), false);
-        assertEquals(Ipv6Session.Action.DIAL, s.announce(ADDRESS, a -> true),
+        s.announce(ADDRESS, a -> true, now);
+        s.conclude(s.dialTarget(now).generation(), false);
+        assertEquals(Ipv6Session.Action.DIAL, s.announce(ADDRESS, a -> true, now),
                 "the same address after a failure: dialled again (a pinhole may have opened)");
-        s.conclude(s.dialTarget().generation(), false);
-        s.announce(OTHER_ADDRESS, a -> true);
-        s.conclude(s.dialTarget().generation(), true);
-        s.announce(ADDRESS, a -> true);
-        s.conclude(s.dialTarget().generation(), false);
+        s.conclude(s.dialTarget(now).generation(), false);
+        s.announce(OTHER_ADDRESS, a -> true, now);
+        s.conclude(s.dialTarget(now).generation(), true);
+        s.announce(ADDRESS, a -> true, now);
+        s.conclude(s.dialTarget(now).generation(), false);
         assertEquals(4, s.dials());
-        assertEquals(Ipv6Session.Action.REPORT, s.announce(OTHER_ADDRESS, a -> true), "no fifth dial");
-        assertNull(s.dialTarget());
-        assertEquals(0x05, s.status(), "not published");
+        return s;
+    }
+
+    @Test
+    void atMostFourDialsInABurstAndAFailedAddressIsDialledAgain() {
+        Ipv6Session s = spent(0);
+        assertEquals(Ipv6Session.Action.REPORT, s.announce(OTHER_ADDRESS, a -> true, 1000), "no fifth dial");
+        assertNull(s.dialTarget(1000));
+        assertEquals(Ipv6Session.Verdict.WAITING, s.verdict());
+        assertEquals(0x01, s.status(), "held, a test still to come: no dial ran for it (#153)");
         assertNull(s.publishedAddress());
+        assertFalse(s.releaseHeld(Ipv6Session.DIAL_REFILL_MS - 1), "no dial back before 30 minutes");
+        assertEquals(Ipv6Session.Action.NONE, s.announce(OTHER_ADDRESS, a -> true, 2000), "repeated while held");
+        assertEquals(Ipv6Session.Action.NONE, s.announce(ADDRESS, a -> true, 3000),
+                "another address while held: still 0x01, nothing to report");
+        assertEquals(0x01, s.status());
+    }
+
+    @Test
+    void oneDialComesBackEveryThirtyMinutes() {
+        long t0 = 5_000;
+        Ipv6Session s = spent(t0);
+        long refill = Ipv6Session.DIAL_REFILL_MS;
+        assertEquals(4, s.dialsSpent(t0 + refill - 1));
+        assertEquals(3, s.dialsSpent(t0 + refill));
+        assertEquals(2, s.dialsSpent(t0 + 2 * refill + refill / 2), "the half interval run is kept");
+        assertEquals(1, s.dialsSpent(t0 + 3 * refill));
+        assertEquals(0, s.dialsSpent(t0 + 10 * refill), "never below zero");
+
+        // A full budget again: four dials in a burst, and the clock starts at the first of them
+        long t1 = t0 + 10 * refill + 123;
+        for (int i = 0; i < 4; i++) {
+            byte[] address = hash("20010db80000000000000000000001" + String.format("%02x", i));
+            assertEquals(Ipv6Session.Action.DIAL, s.announce(address, a -> true, t1), "dial " + i);
+            s.conclude(s.dialTarget(t1).generation(), false);
+        }
+        assertEquals(Ipv6Session.Action.REPORT, s.announce(ADDRESS, a -> true, t1), "the burst is spent");
+        assertEquals(4, s.dialsSpent(t1 + refill - 1));
+        assertEquals(3, s.dialsSpent(t1 + refill));
+        assertEquals(8, s.dials(), "dials made over the connection");
+    }
+
+    @Test
+    void anAddressHeldAtTheCapIsDialledOnceADialComesBack() {
+        long t0 = 0;
+        Ipv6Session s = spent(t0);
+        assertEquals(Ipv6Session.Action.REPORT, s.announce(OTHER_ADDRESS, a -> true, t0));
+        assertEquals(Ipv6Session.DIAL_REFILL_MS, s.armRefillTimer(t0), "the timer waits for the first dial back");
+        assertEquals(-1, s.armRefillTimer(t0 + 10), "armed once");
+
+        long back = t0 + Ipv6Session.DIAL_REFILL_MS;
+        s.refillTimerFired();
+        assertTrue(s.releaseHeld(back), "dialled without waiting for the client to send it again");
+        assertEquals(0x01, s.status(), "held, the dial runs");
+        Ipv6Session.Dial dial = s.dialTarget(back);
+        assertArrayEquals(OTHER_ADDRESS, dial.address());
+        assertTrue(s.conclude(dial.generation(), true));
+        assertEquals(0x07, s.status());
+        assertArrayEquals(OTHER_ADDRESS, s.publishedAddress());
+        assertEquals(-1, s.armRefillTimer(back), "nothing held any more");
+        assertFalse(s.releaseHeld(back));
+    }
+
+    @Test
+    void anAddressHeldAtTheCapAndRepeatedAfterADialCameBackIsDialledAtOnce() {
+        Ipv6Session s = spent(0);
+        s.announce(OTHER_ADDRESS, a -> true, 0);
+        assertEquals(Ipv6Session.Action.DIAL, s.announce(OTHER_ADDRESS, a -> true, Ipv6Session.DIAL_REFILL_MS),
+                "aMule repeats the address when its pinhole opens");
+        assertArrayEquals(OTHER_ADDRESS, s.dialTarget(Ipv6Session.DIAL_REFILL_MS).address());
+        assertFalse(s.releaseHeld(Ipv6Session.DIAL_REFILL_MS), "dialled already");
+    }
+
+    @Test
+    void aWithdrawalDropsTheAddressHeldAtTheCap() {
+        Ipv6Session s = spent(0);
+        s.announce(OTHER_ADDRESS, a -> true, 0);
+        assertEquals(Ipv6Session.Action.REPORT, s.announce(new byte[16], a -> true, 0));
+        assertEquals(0, s.status());
+        assertFalse(s.releaseHeld(Ipv6Session.DIAL_REFILL_MS), "nothing to dial");
+        assertNull(s.dialTarget(Ipv6Session.DIAL_REFILL_MS));
+    }
+
+    @Test
+    @Timeout(10)
+    void theTimerDialsTheAddressHeldAtTheCapAndSendsTheVerdict() throws Exception {
+        assumeIpv6();
+        ScriptedDialer dialer = new ScriptedDialer(false);
+        AtomicLong clock = new AtomicLong(1_000_000);
+        List<Runnable> tasks = new CopyOnWriteArrayList<>();
+        List<Long> delays = new CopyOnWriteArrayList<>();
+        Ipv6SourceService service = new Ipv6SourceService(Ipv6SourceService::isGlobalUnicast, dialer, clock::get,
+                (task, delayMs) -> {
+                    tasks.add(task);
+                    delays.add(delayMs);
+                });
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ClientRegistry registry = new ClientRegistry();
+        Ipv6Context ctx = login(ON, registry, service, hash("00112233445566778899AABBCCDDEEFF"), null, out);
+        int idents = awaitServerIdents(out, 1).size();
+
+        PacketProcessor processor = new PacketProcessor();
+        for (int i = 0; i < Ipv6Session.MAX_DIALS; i++) {
+            byte[] address = hash("20010db80000000000000000000002" + String.format("%02x", i));
+            processor.processPacket(ctx, new Packet(Packet.PROTOCOL_ED2K, OpCode.IPV6_UPDATE.value, address), out);
+            idents += 2;
+            assertEquals(0x05, status(awaitServerIdents(out, idents).get(idents - 1)), "dial " + i + ": not reached");
+        }
+        processor.processPacket(ctx, new Packet(Packet.PROTOCOL_ED2K, OpCode.IPV6_UPDATE.value, ADDRESS), out);
+        idents++;
+        assertEquals(0x01, status(awaitServerIdents(out, idents).get(idents - 1)), "held at the cap");
+        assertEquals(Ipv6Session.MAX_DIALS, dialer.dialled.size());
+        assertEquals(List.of(Ipv6Session.DIAL_REFILL_MS), delays, "one timer, until the first dial comes back");
+
+        dialer.answer = true;
+        clock.addAndGet(Ipv6Session.DIAL_REFILL_MS);
+        tasks.get(0).run();
+        idents++;
+        assertEquals(0x07, status(awaitServerIdents(out, idents).get(idents - 1)), "dialled by the timer, reached");
+        assertEquals(InetAddress.getByAddress(ADDRESS), dialer.dialled.get(Ipv6Session.MAX_DIALS));
+        assertArrayEquals(ADDRESS, ctx.getState().ipv6().publishedAddress());
+        assertEquals(1, tasks.size(), "no other timer");
+    }
+
+    @Test
+    void aTimerFiringEarlyWaitsAgainAndAClosedConnectionIsNotDialled() throws Exception {
+        assumeIpv6();
+        ScriptedDialer dialer = new ScriptedDialer(false);
+        AtomicLong clock = new AtomicLong(0);
+        List<Runnable> tasks = new CopyOnWriteArrayList<>();
+        List<Long> delays = new CopyOnWriteArrayList<>();
+        Ipv6SourceService service = new Ipv6SourceService(a -> true, dialer, clock::get, (task, delayMs) -> {
+            tasks.add(task);
+            delays.add(delayMs);
+        });
+        ClientRegistry registry = new ClientRegistry();
+        Ipv6Context ctx = new Ipv6Context(ON, registry, service);
+        ClientState state = client("10.0.0.1", 5, hash("00112233445566778899AABBCCDDEEFF"));
+        ctx.setState(state);
+        registry.add(state, p -> { });
+        for (int i = 0; i < Ipv6Session.MAX_DIALS; i++) {
+            state.ipv6().announce(hash("20010db80000000000000000000003" + String.format("%02x", i)), a -> true, 0);
+            state.ipv6().conclude(state.ipv6().dialTarget(0).generation(), false);
+        }
+        service.onUpdate(ctx, ADDRESS);
+        assertEquals(1, tasks.size());
+
+        clock.set(Ipv6Session.DIAL_REFILL_MS / 2);
+        tasks.get(0).run();
+        assertEquals(2, tasks.size(), "too early: armed again");
+        assertEquals(Ipv6Session.DIAL_REFILL_MS / 2, delays.get(1));
+
+        registry.remove(state);
+        clock.set(Ipv6Session.DIAL_REFILL_MS);
+        tasks.get(1).run();
+        assertEquals(Ipv6Session.Verdict.WAITING, state.ipv6().verdict(), "the client left: no dial");
+        assertEquals(Ipv6Session.MAX_DIALS, state.ipv6().dials());
+        assertEquals(2, tasks.size());
     }
 
     // ---- login, flags and verdict
@@ -474,7 +628,7 @@ class Ipv6SourceServiceTest {
 
     static ClientState lowIdRequester(boolean announced) throws IOException {
         ClientState requester = client("10.0.0.9", 9, hash("99999999999999999999999999999999"));
-        if (announced) requester.ipv6().announce(hash("20010db8000000000000000000000009"), a -> true);
+        if (announced) requester.ipv6().announce(hash("20010db8000000000000000000000009"), a -> true, 0);
         return requester;
     }
 
@@ -504,7 +658,7 @@ class Ipv6SourceServiceTest {
         assumeIpv6();
         // Not announced (eMule), HighID (reaches a LowID by callback), another server, or the option off
         ClientState highId = client("91.216.110.43", 0x2B6ED85BL, hash("99999999999999999999999999999998"));
-        highId.ipv6().announce(hash("20010db8000000000000000000000008"), a -> true);
+        highId.ipv6().announce(hash("20010db8000000000000000000000008"), a -> true, 0);
         Ipv6Context server = sourcesSetup(ON, lowIdRequester(true));
         server.setFromServer(true);
         // A LowID gets only the HighID source; the HighID and the other server get all four (#126)

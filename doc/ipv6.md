@@ -69,8 +69,13 @@ address only once it has reached the client on it:
    sends `0x03`. A withdrawn or unusable address gets an `OP_SERVERIDENT` without the tag.
 4. The same address announced again keeps its verdict, except after a failure: it is dialled again, for a pinhole
    opened since (aMule sends it again once in that case). A new address is held back until its own dial.
-5. At most 4 dials per connection, the login's included, as ed2k-server: the address goes where the client points
-   it. Beyond, a new address is not dialled and its status is `0x05`.
+5. At most 4 dials in a burst, the login's included, then one dial given back every 30 minutes, up to 4, as
+   ed2k-server 0.9.91: the address goes where the client points it, so a client naming new addresses gets at most 48
+   more dials a day. A long session whose prefix rotates or whose pinhole closes still gets its new address dialled
+   (ed2k-server#67, #153). An address announced while every dial is spent is held with status `0x01` (a test still to
+   come, as ed2k-server and eNode-go), not published, and dialled by a timer once a dial comes back: aMule sends the
+   same address again only when its pinhole opens, so it would otherwise stay unpublished. The same address repeated
+   after a dial came back is dialled at once.
 
 aMule sends an address nothing has proved yet only in `OP_IPV6_UPDATE`, right after an `OP_IDCHANGE` with `0x4000`,
 `0x8000` and `0x400000`: the login comes before the flags. Both the update and the dial-back are therefore needed, and

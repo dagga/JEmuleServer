@@ -114,6 +114,11 @@ public class ClientRegistry {
         }
     }
 
+    /** Whether {@code s} is still a registered connection: false once it closed or was replaced. */
+    public boolean isConnected(ClientState s) {
+        return s != null && connections.get(s.connectionId()) == s;
+    }
+
     public ClientState get(long clientId) {
         Set<Integer> set = clientIdIndex.get(clientId);
         if (set == null || set.isEmpty()) return null;
