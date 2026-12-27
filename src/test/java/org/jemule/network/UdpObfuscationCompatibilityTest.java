@@ -116,6 +116,34 @@ class UdpObfuscationCompatibilityTest {
         assertNotEquals(k1, k2);
     }
 
+    static int keyOf(String address) throws Exception {
+        return org.jemule.security.UdpObfuscation.serverKeyFor(InetAddress.getByName(address));
+    }
+
+    @Test
+    void anIpv6ClientIsKeyedByItsSlash64() throws Exception {
+        assertEquals(keyOf("2001:db8:1:2::1"), keyOf("2001:db8:1:2:ffff:eeee:dddd:cccc"), "same /64");
+        assertNotEquals(keyOf("2001:db8:1:2::1"), keyOf("2001:db8:1:3::1"), "another /64");
+        assertNotEquals(keyOf("2001:db8:1:2::1"), keyOf("2001:db9:1:2::1"));
+    }
+
+    @Test
+    void anIpv4KeyIsDerivedFromTheFourBytesAlsoWhenMapped() throws Exception {
+        java.lang.reflect.Field secret = org.jemule.security.UdpObfuscation.class.getDeclaredField("SECRET");
+        secret.setAccessible(true);
+        MessageDigest md5 = MessageDigest.getInstance("MD5");
+        md5.update((byte[]) secret.get(null));
+        md5.update(new byte[]{10, 0, 0, 1});
+        int key = ByteBuffer.wrap(md5.digest()).order(ByteOrder.LITTLE_ENDIAN).getInt();
+        assertEquals(key != 0 ? key : 1, keyOf("10.0.0.1"), "MD5(secret, IP), unchanged");
+
+        // InetAddress.getByAddress would return an Inet4Address: only this factory keeps the mapped form
+        byte[] mapped = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, (byte) 0xFF, (byte) 0xFF, 10, 0, 0, 1};
+        InetAddress address = java.net.Inet6Address.getByAddress(null, mapped, -1);
+        assertEquals(16, address.getAddress().length);
+        assertEquals(keyOf("10.0.0.1"), org.jemule.security.UdpObfuscation.serverKeyFor(address));
+    }
+
     @Test
     void globServStatResAnnouncesTheObfuscationPorts() throws Exception {
         byte[] answer = exchange(statReq(0x55AA0001), SERVER_PORT + 4);
