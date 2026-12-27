@@ -642,4 +642,290 @@ class LowIdHolePunchTest {
                 service.handleCallbackRequest(request, ip("9.9.9.9"), 40000, true, null));
         assertTrue(sent.isEmpty());
     }
+
+    // IPv6 endpoints in 0x61 (#157, ed2k-server#69)
+
+    static final String A6 = "2001:db8:1::a";
+    static final String B6 = "2001:db8:2::b";
+
+    /** The only 0x61 sent to {@code c}: its body. */
+    byte[] infoTo(ClientState c) {
+        List<Packet> infos = to(c).stream().filter(p -> p.opcode() == NatOpcodes.OP_LOWID_HOLEPUNCH_INFO).toList();
+        assertEquals(1, infos.size(), "one 0x61: " + opcodes(to(c)));
+        return infos.getFirst().data();
+    }
+
+    /** The lengths of the 0x61 sent to {@code c}, in order. */
+    List<Integer> infoLengths(ClientState c) {
+        return to(c).stream().filter(p -> p.opcode() == NatOpcodes.OP_LOWID_HOLEPUNCH_INFO)
+                .map(p -> p.data().length).toList();
+    }
+
+    @Test
+    void aPairWithTwoIpv6EndpointsGetsThe54ByteInfo() throws Exception {
+        ClientState a = lowId(0xA, 12, "5.6.7.8", SUPPORTS, 4672);
+        ClientState b = lowId(0xB, 14, "9.9.9.9", SUPPORTS | REQUESTS, 5672);
+        // A also sent an IPv4 0x9F, B did not
+        assertTrue(service.handleKeepalive(hash(0xA), ip("5.6.7.8"), 0x9C41, false));
+        service.onKeepalive6(12, ip(A6), 0x1234);
+        service.onKeepalive6(14, ip(B6), 0xC352);
+        punch(a, 14, 4672);
+
+        byte[] toA = ByteBuffer.allocate(54)
+                .put(new byte[]{9, 9, 9, 9, 0x36, 0x12, 0x28, 0x16}).put(hash(0xB))
+                .put(new byte[]{ROLE_FIRST, 14, 0, 0, 0, 0x03})
+                .put(new byte[]{5, 6, 7, 8, 0x41, (byte) 0x9C})
+                .put(new byte[]{0x20, 0x01, 0x0D, (byte) 0xB8, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0B})
+                .put(new byte[]{0x52, (byte) 0xC3}).array();
+        assertArrayEquals(toA, infoTo(a), "A's own IPv4 endpoint, then B's IPv6 in network order and its port LE");
+        byte[] toB = ByteBuffer.allocate(54)
+                .put(new byte[]{5, 6, 7, 8, 0x36, 0x12, 0x41, (byte) 0x9C}).put(hash(0xA))
+                .put(new byte[]{ROLE_SECOND, 12, 0, 0, 0, 0x01})
+                .put(new byte[6])
+                .put(new byte[]{0x20, 0x01, 0x0D, (byte) 0xB8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0A})
+                .put(new byte[]{0x34, 0x12}).array();
+        assertArrayEquals(toB, infoTo(b), "zeros for B, which sent no IPv4 0x9F, so that offset 36 does not move");
+        assertEquals(1, service.holePunchCounters().get("info"));
+        assertEquals(1, service.holePunchCounters().get("info_v6"));
+    }
+
+    @Test
+    void oneIpv6EndpointAloneChangesNothing() throws Exception {
+        for (long withSlot : new long[]{12, 14}) {
+            // The same pair without any IPv6 endpoint, then with one
+            List<byte[]> before = null;
+            for (boolean slot : new boolean[]{false, true}) {
+                setup();
+                sent.clear();
+                ClientState a = lowId(0xA, 12, "5.6.7.8", SUPPORTS, 4672);
+                ClientState b = lowId(0xB, 14, "9.9.9.9", SUPPORTS, 5672);
+                assertTrue(service.handleKeepalive(hash(0xB), ip("9.9.9.9"), 40002, false));
+                if (slot) service.onKeepalive6(withSlot, ip(A6), 50001);
+                punch(a, 14, 4672);
+                List<byte[]> frames = List.of(infoTo(a), infoTo(b));
+                assertEquals(30, frames.get(0).length);
+                assertEquals(36, frames.get(1).length);
+                if (before == null) before = frames;
+                assertArrayEquals(before.get(0), frames.get(0));
+                assertArrayEquals(before.get(1), frames.get(1));
+                assertEquals(0, service.holePunchCounters().get("info_v6"));
+            }
+        }
+    }
+
+    @Test
+    void anIpv6EndpointIsGivenForTenMinutes() throws Exception {
+        ClientState a = lowId(0xA, 12, "5.6.7.8", 0, 4672);
+        ClientState b = lowId(0xB, 14, "9.9.9.9", 0, 5672);
+        service.onKeepalive6(14, ip(B6), 50002);
+        advance(NatCallbackService.KEEPALIVE_TTL_MS);
+        service.onKeepalive6(12, ip(A6), 50001);
+        punch(a, 14, 4672);
+        assertEquals(54, infoTo(a).length, "600 s old: still fresh");
+        assertEquals(54, infoTo(b).length);
+        advance(1);
+        sent.clear();
+        punch(a, 14, 4672);
+        assertEquals(30, infoTo(a).length, "B's is stale: neither side gets one");
+        assertEquals(30, infoTo(b).length);
+    }
+
+    @Test
+    void anIpv6OnlyPairIsPunched() throws Exception {
+        // Logged in over IPv6, no 0x9F over IPv4, no known UDP port on either side
+        ClientState a = lowId(0xA, 12, A6, NATT, 0);
+        ClientState b = lowId(0xB, 14, B6, NATT, 0);
+        punch(a, 14, 0);
+        assertEquals(FAIL_NO_IPV4, failReason(a, 14), "without their IPv6 0x9F");
+        assertTrue(to(b).isEmpty());
+
+        sent.clear();
+        service.onKeepalive6(12, ip(A6), 50001);
+        service.onKeepalive6(14, ip(B6), 50002);
+        punch(a, 14, 0);
+        assertEquals(List.of(NatOpcodes.OP_LOWID_HOLEPUNCH_INFO), opcodes(to(a)));
+        assertEquals(List.of(NatOpcodes.OP_LOWID_HOLEPUNCH_INFO), opcodes(to(b)), "no bridge either");
+        for (ClientState c : List.of(a, b)) {
+            byte[] info = infoTo(c);
+            assertEquals(54, info.length);
+            assertArrayEquals(new byte[4], Arrays.copyOfRange(info, 0, 4), "no IPv4 of the peer");
+            assertEquals(4662, le(info).getShort(4));
+            assertEquals(0, le(info).getShort(6), "no UDP port of the peer over IPv4");
+            assertArrayEquals(new byte[6], Arrays.copyOfRange(info, 30, 36), "no IPv4 endpoint of its own");
+        }
+        assertArrayEquals(ip(B6).getAddress(), Arrays.copyOfRange(infoTo(a), 36, 52));
+        assertEquals(50002, le(infoTo(a)).getShort(52) & 0xFFFF);
+        assertArrayEquals(ip(A6).getAddress(), Arrays.copyOfRange(infoTo(b), 36, 52));
+        assertEquals(50001, le(infoTo(b)).getShort(52) & 0xFFFF);
+    }
+
+    @Test
+    void anIpv6PairNeedsNoKnownUdpPort() throws Exception {
+        // IPv4 logins: 0x62 reason 4 for a target without a port, 3 for a requester without one
+        ClientState a = lowId(0xA, 12, "5.6.7.8", 0, 4672);
+        ClientState b = lowId(0xB, 13, "9.9.9.9", NATT, 0);
+        punch(a, 13, 4672);
+        assertEquals(FAIL_TARGET_NO_UDP, failReason(a, 13));
+        sent.clear();
+        punch(b, 12, 0);
+        assertEquals(FAIL_BAD_REQUEST, failReason(b, 12));
+
+        service.onKeepalive6(12, ip(A6), 50001);
+        service.onKeepalive6(13, ip(B6), 50002);
+        sent.clear();
+        punch(a, 13, 4672);
+        assertEquals(54, infoTo(a).length);
+        assertEquals(0, le(infoTo(a)).getShort(6), "B's IPv4 UDP port is not known");
+        sent.clear();
+        punch(b, 12, 0);
+        assertEquals(54, infoTo(b).length);
+        assertEquals(54, infoTo(a).length);
+    }
+
+    @Test
+    void theOtherReasonsStillApplyToAnIpv6Requester() throws Exception {
+        ClientState a = lowId(0xA, 12, "5.6.7.8", 0, 4672);
+        service.onKeepalive6(12, ip(A6), 50001);
+        punch(a, 12, 4672);
+        assertEquals(FAIL_BAD_REQUEST, failReason(a, 12), "a punch to itself");
+        sent.clear();
+        punch(a, 999, 4672);
+        assertEquals(FAIL_TARGET_NOT_CONNECTED, failReason(a, 999));
+        sent.clear();
+        long highId = ClientState.ipToLong(ip("80.1.2.3"));
+        client(0xC, highId, "80.1.2.3", 0, 4672);
+        punch(a, highId, 4672);
+        assertEquals(FAIL_TARGET_IS_HIGHID, failReason(a, highId));
+        // Targets without a session, so without an IPv6 endpoint
+        sent.clear();
+        lowId(0xD, 16, "9.9.9.9", 0, 0);
+        punch(a, 16, 4672);
+        assertEquals(FAIL_TARGET_NO_UDP, failReason(a, 16));
+        sent.clear();
+        lowId(0xE, 18, "2001:db8::5", 0, 0);
+        punch(a, 18, 4672);
+        assertEquals(FAIL_NO_IPV4, failReason(a, 18));
+    }
+
+    @Test
+    void anExtensionPairWithIpv4IsStillWokenFirst() throws Exception {
+        ClientState a = lowId(0xA, 11, "5.6.7.8", EXT, 4672);
+        ClientState b = lowId(0xB, 13, "9.9.9.9", EXT, 5672);
+        service.onKeepalive6(11, ip(A6), 50001);
+        service.onKeepalive6(13, ip(B6), 50002);
+        punch(a, 13, 4672);
+        assertTrue(to(a).isEmpty(), "the requester waits");
+        assertEquals(List.of(NatOpcodes.OP_NAT_CALLBACKREQUESTED), opcodes(to(b)));
+        assertArrayEquals(new byte[]{5, 6, 7, 8, 0x40, 0x12, 11, 0, 0, 0, 0}, to(b).getFirst().data());
+        // A 0x9F over IPv6 fills its slot, the IPv4 one releases the 0x61
+        service.onKeepalive6(13, ip(B6), 50003);
+        assertTrue(to(a).isEmpty());
+        assertTrue(service.handleKeepalive(hash(0xB), ip("9.9.9.9"), 40002, false));
+        byte[] toA = infoTo(a);
+        assertEquals(54, toA.length);
+        assertEquals(40002, le(toA).getShort(6) & 0xFFFF);
+        assertEquals(50003, le(toA).getShort(52) & 0xFFFF);
+        assertEquals(54, infoTo(b).length);
+    }
+
+    @Test
+    void anExtensionPairWithoutIpv4IsAnsweredAtOnceWithoutAWake() throws Exception {
+        // Either side, or both, logged in over IPv6: a 0x37 has no IPv4 to carry, or none to be of use to
+        String[][] logins = {{A6, B6}, {A6, "9.9.9.9"}, {"5.6.7.8", B6}};
+        for (String[] login : logins) {
+            setup();
+            sent.clear();
+            timers.clear();
+            ClientState a = lowId(0xA, 11, login[0], EXT, 4672);
+            ClientState b = lowId(0xB, 13, login[1], EXT, 5672);
+            service.onKeepalive6(11, ip(A6), 50001);
+            service.onKeepalive6(13, ip(B6), 50002);
+            punch(a, 13, 4672);
+            String pair = String.join(" ", login);
+            assertEquals(List.of(NatOpcodes.OP_LOWID_HOLEPUNCH_INFO), opcodes(to(a)), pair);
+            assertEquals(List.of(NatOpcodes.OP_LOWID_HOLEPUNCH_INFO), opcodes(to(b)), pair);
+            assertEquals(54, infoTo(b).length);
+            assertEquals(0, service.holePunchCounters().get("ext_started"));
+            advance(10_000);
+            assertEquals(List.of(54, 54, 54), infoLengths(a), "then the resends");
+            assertEquals(List.of(54, 54, 54), infoLengths(b));
+            assertEquals(0, service.holePunch().pendingCount());
+        }
+    }
+
+    @Test
+    void noWakeWithoutTheRequestersUdpPort() throws Exception {
+        ClientState a = lowId(0xA, 11, "5.6.7.8", EXT, 0);
+        ClientState b = lowId(0xB, 13, "9.9.9.9", EXT, 5672);
+        punch(a, 13, 0);
+        assertEquals(FAIL_BAD_REQUEST, failReason(a, 13));
+        assertTrue(to(b).isEmpty(), "no 0x37 with port 0");
+        // The pair can meet over IPv6: answered at once
+        service.onKeepalive6(11, ip(A6), 50001);
+        service.onKeepalive6(13, ip(B6), 50002);
+        sent.clear();
+        punch(a, 13, 0);
+        assertEquals(List.of(NatOpcodes.OP_LOWID_HOLEPUNCH_INFO), opcodes(to(b)));
+        assertEquals(54, infoTo(a).length);
+    }
+
+    @Test
+    void noBridgeForATargetThatSentAnIpv6Keepalive() throws Exception {
+        ClientState a = lowId(0xA, 12, "5.6.7.8", 0, 4672);
+        ClientState b = lowId(0xB, 13, "9.9.9.9", NATT, 5672);
+        // The requester's IPv6 0x9F says nothing of the target
+        service.onKeepalive6(12, ip(A6), 50001);
+        punch(a, 13, 4672);
+        assertTrue(bridged(b));
+        sent.clear();
+        service.onKeepalive6(13, ip(B6), 50002);
+        punch(a, 13, 4672);
+        assertFalse(bridged(b), "it reads 0x61");
+        // Even once that 0x9F is no longer fresh
+        advance(NatCallbackService.KEEPALIVE_TTL_MS + 1);
+        sent.clear();
+        punch(a, 13, 4672);
+        assertEquals(30, infoTo(b).length);
+        assertFalse(bridged(b));
+    }
+
+    @Test
+    void theResendsFollowTheIpv6Endpoints() throws Exception {
+        ClientState a = lowId(0xA, 12, "5.6.7.8", 0, 4672);
+        ClientState b = lowId(0xB, 14, "9.9.9.9", 0, 5672);
+        service.onKeepalive6(12, ip(A6), 50001);
+        // B's appears between the first 0x61 and its first resend
+        punch(a, 14, 4672);
+        advance(1_000);
+        service.onKeepalive6(14, ip(B6), 50002);
+        advance(5_000);
+        assertEquals(List.of(30, 54, 54), infoLengths(a));
+        assertEquals(List.of(30, 54, 54), infoLengths(b));
+        assertEquals(3, service.holePunchCounters().get("info"));
+        assertEquals(2, service.holePunchCounters().get("info_v6"));
+
+        // A's expires between the two resends
+        advance(NatCallbackService.KEEPALIVE_TTL_MS - 6_000 - 2_000);
+        service.onKeepalive6(14, ip(B6), 50002);
+        sent.clear();
+        punch(a, 14, 4672);
+        advance(5_000);
+        assertEquals(List.of(54, 54, 30), infoLengths(a));
+        assertEquals(List.of(54, 54, 30), infoLengths(b));
+    }
+
+    @Test
+    void anIpv6OnlyPairWhoseEndpointExpiredGetsA0x62AtTheResend() throws Exception {
+        ClientState a = lowId(0xA, 12, A6, 0, 4672);
+        ClientState b = lowId(0xB, 14, B6, 0, 5672);
+        service.onKeepalive6(14, ip(B6), 50002);
+        advance(NatCallbackService.KEEPALIVE_TTL_MS - 2_000);
+        service.onKeepalive6(12, ip(A6), 50001);
+        punch(a, 14, 4672);
+        advance(5_000);
+        assertEquals(List.of(NatOpcodes.OP_LOWID_HOLEPUNCH_INFO, NatOpcodes.OP_LOWID_HOLEPUNCH_INFO,
+                NatOpcodes.OP_LOWID_HOLEPUNCH_FAIL), opcodes(to(a)));
+        assertEquals(FAIL_NO_IPV4, to(a).getLast().data()[4]);
+        assertEquals(2, to(b).size());
+    }
 }
