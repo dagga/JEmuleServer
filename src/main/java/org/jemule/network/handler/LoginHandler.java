@@ -307,7 +307,7 @@ public class LoginHandler {
 
     /**
      * OP_SERVERIDENT for the client of the context: at login, and again with each IPv6 verdict (doc/ipv6.md). Sent
-     * again, it carries the session's NAT callback token unchanged.
+     * again, it carries the session's NAT callback token unchanged, with the tags that go with it.
      */
     public static Packet serverIdent(ClientContext context) {
         return serverIdent(context, false);
@@ -376,6 +376,8 @@ public class LoginHandler {
             // Over TCP only: a 0x9F proven with it counts from any address (NatCallbackService.acceptKeepalive)
             tags.add(new Tag(Tag.TYPE_HASH, Tag.NAME_NATT_TOKEN, nattToken));
             tags.add(new Tag(Tag.TYPE_INTEGER, Tag.NAME_NATT_PROOF, KeepaliveToken.PROOF_VERSION));
+            // The IPv6 extension of the hole punch, proven with that token (#157): to no other client
+            if (context.getServer() != null) tags.addAll(context.getServer().nattIpv6Tags());
         }
         Tag ipv6Status = context.getIpv6SourceService().statusTag(context);
         if (ipv6Status != null) tags.add(ipv6Status);

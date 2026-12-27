@@ -127,6 +127,9 @@ public class Server {
     // Map of UDP sockets bound by startUdpResponder so other components can send via the same source port
     private static final java.util.concurrent.ConcurrentHashMap<Integer, java.net.DatagramSocket> boundUdpSockets = new java.util.concurrent.ConcurrentHashMap<>();
 
+    /** The UDP ports this server listens on over IPv6 at the moment; boundUdpSockets is shared by all the instances. */
+    final java.util.Set<Integer> ipv6UdpPorts = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
     /**
      * Send a UDP packet using a previously-bound DatagramSocket for the given local port.
      * Returns true if the packet was sent, false if no bound socket was available or send failed.
@@ -203,6 +206,41 @@ public class Server {
      */
     public int udpFlags() {
         return natCallbackService.udpFlags();
+    }
+
+    /**
+     * The IPv6 extension of the LowID hole punch this server offers at the moment (#157): the mask of ST_NATT_IPV6
+     * ({@code Tag.NATT_IPV6_*}), 0 when it is not offered.
+     */
+    public int nattIpv6Features() {
+        return nattIpv6Features(config.natTraversal(), config.port(), ipv6UdpPorts);
+    }
+
+    /**
+     * Bit 0x01 needs every part a client uses to be of any use: the callback's 0x9F, its token (only a proof counts
+     * over IPv6), the hole punch, an address to send to, and TCP + 4 listening on it. Bit 0x02 also needs the two
+     * obfuscated ports.
+     */
+    static int nattIpv6Features(org.jemule.config.NatTraversalConfig nat, int port, java.util.Set<Integer> ipv6UdpPorts) {
+        if (!nat.holePunch() || !nat.natCallbackToken() || nat.publicIpv6Address() == null
+                || !ipv6UdpPorts.contains(port + 4)) {
+            return 0;
+        }
+        int features = Tag.NATT_IPV6_KEEPALIVE;
+        if (ipv6UdpPorts.contains(port + 12) && ipv6UdpPorts.contains(port + 14)) features |= Tag.NATT_IPV6_OBFUSCATED;
+        return features;
+    }
+
+    /**
+     * ST_IPV6 (this server's address) and ST_NATT_IPV6 ({@link #nattIpv6Features()}), always together; none when the
+     * extension is not offered.
+     */
+    public List<Tag> nattIpv6Tags() {
+        org.jemule.config.NatTraversalConfig nat = config.natTraversal(); // read once: it may be replaced meanwhile
+        int features = nattIpv6Features(nat, config.port(), ipv6UdpPorts);
+        if (features == 0) return List.of();
+        return List.of(new Tag(Tag.TYPE_HASH, Tag.NAME_IPV6, nat.publicIpv6Address()),
+                new Tag(Tag.TYPE_INT8, Tag.NAME_NATT_IPV6, (byte) features));
     }
 
     /** Runs a timer of the LowID hole punch; none once the server stops. */
@@ -369,6 +407,9 @@ public class Server {
         this.ipFilterUpdater = createIpFilterUpdater(config.ipFilterPath());
         this.geoIp = config.geoIpUrl().isEmpty() ? null
                 : new org.jemule.core.GeoIpUpdater(config.geoIpUrl(), geoIpCachePath(config));
+        if (!config.natTraversal().publicIpv6().isEmpty() && config.natTraversal().publicIpv6Address() == null) {
+            log.warn("publicIpv6 ignored, not a global unicast IPv6 address: {}", config.natTraversal().publicIpv6());
+        }
         this.serverGossip = new ServerGossip(config.serverPeers(), this.ipFilter, serverBans);
         this.serverGossip.useSockets(() -> boundUdpSockets.get(config.port() + 4),
                 () -> boundUdpSockets.get(config.port() + 14), this::buildGlobServStatRes);
@@ -1378,6 +1419,8 @@ public class Server {
 
                         // Register bound socket so other threads can send via the same source port
                         boundUdpSockets.put(bindPort, ds);
+                        // The wildcard is :: when the socket takes IPv6, 0.0.0.0 when the JVM or the system has none
+                        if (ds.getLocalAddress() instanceof java.net.Inet6Address) ipv6UdpPorts.add(bindPort);
 
                         ds.setSoTimeout(1000);
                         byte[] buf = new byte[4096];
@@ -1402,6 +1445,7 @@ public class Server {
                         }
                     } finally {
                         if (ds != null) {
+                            ipv6UdpPorts.remove(bindPort);
                             boundUdpSockets.remove(bindPort, ds);
                             if (!ds.isClosed()) ds.close();
                         }
