@@ -19,6 +19,9 @@
 
 package org.jemule.config;
 
+import org.jemule.network.ipv6.Ipv6SourceService;
+
+import java.net.Inet6Address;
 import java.util.Properties;
 
 /**
@@ -40,11 +43,24 @@ import java.util.Properties;
  *                    may ask, with a server-key obfuscated 0xA6 with requester ID 0, to wake a LowID of this server;
  *                    announced by SRV_UDPFLG_FOREIGN_NAT_CALLBACK (0x100000) in the UDP flags. It needs
  *                    {@code natCallback} (key {@code natCallbackCrossServer}; doc/nat-callback-cross-server.md).
+ * @param publicIpv6 This server's public IPv6 address, announced with the IPv6 extension of the hole punch (ST_IPV6 and
+ *                    ST_NATT_IPV6, #157). Empty: the extension is off. Kept as written in the configuration, even when
+ *                    it is not usable: see {@link #publicIpv6Address()} (key {@code publicIpv6}).
  */
 public record NatTraversalConfig(boolean natCallback, boolean natCallbackToken, boolean natHolePunch,
-                                 boolean natCallbackCrossServer) {
+                                 boolean natCallbackCrossServer, String publicIpv6) {
 
     public static final NatTraversalConfig DEFAULT = new NatTraversalConfig(false, false, false, false);
+
+    public NatTraversalConfig {
+        publicIpv6 = publicIpv6 == null ? "" : publicIpv6.trim();
+    }
+
+    /** Without a public IPv6 address, so without the IPv6 extension of the hole punch. */
+    public NatTraversalConfig(boolean natCallback, boolean natCallbackToken, boolean natHolePunch,
+                              boolean natCallbackCrossServer) {
+        this(natCallback, natCallbackToken, natHolePunch, natCallbackCrossServer, "");
+    }
 
     /** The callback alone, without the keepalive session token, the hole punch nor the cross-server callback. */
     public NatTraversalConfig(boolean natCallback) {
@@ -71,6 +87,25 @@ public record NatTraversalConfig(boolean natCallback, boolean natCallbackToken, 
         return natCallback && natCallbackCrossServer;
     }
 
+    /** The 16 bytes of {@code publicIpv6}, or null when it is empty or not usable ({@link #parsePublicIpv6}). */
+    public byte[] publicIpv6Address() {
+        return parsePublicIpv6(publicIpv6);
+    }
+
+    /**
+     * The 16 bytes of a global unicast IPv6 address, or null for anything else. Only a literal, without brackets nor
+     * scope: a name is never looked up, as this is read at each login.
+     */
+    static byte[] parsePublicIpv6(String text) {
+        if (text == null || text.isBlank() || text.indexOf('%') >= 0 || text.indexOf('[') >= 0) return null;
+        try {
+            byte[] address = Inet6Address.ofLiteral(text.trim()).getAddress();
+            return Ipv6SourceService.isGlobalUnicast(address) ? address : null;
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
     /** Creates a NatTraversalConfig from a Properties object, using DEFAULT values for missing keys. */
     public static NatTraversalConfig fromProperties(Properties props) {
         return new NatTraversalConfig(
@@ -79,7 +114,8 @@ public record NatTraversalConfig(boolean natCallback, boolean natCallbackToken, 
                         String.valueOf(DEFAULT.natCallbackToken())).trim()),
                 Boolean.parseBoolean(props.getProperty("natHolePunch", String.valueOf(DEFAULT.natHolePunch())).trim()),
                 Boolean.parseBoolean(props.getProperty("natCallbackCrossServer",
-                        String.valueOf(DEFAULT.natCallbackCrossServer())).trim())
+                        String.valueOf(DEFAULT.natCallbackCrossServer())).trim()),
+                props.getProperty("publicIpv6", DEFAULT.publicIpv6())
         );
     }
 }
