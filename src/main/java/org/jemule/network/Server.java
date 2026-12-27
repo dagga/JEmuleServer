@@ -1616,6 +1616,9 @@ public class Server {
             natCallbackService.handleKeepalive(java.util.Arrays.copyOfRange(recv, 2, recv.length), reply.address(),
                     reply.port(), reply.obfuscator() != null);
         } else if (opcode == NatOpcodes.OP_NAT_CALLBACKREQUEST) { // <target ID 4><requester ID 4>, obfuscated
+            // Over IPv6 only the cross-server form exists, and only while it is offered (#158)
+            if (reply.address() instanceof java.net.Inet6Address
+                    && (nattIpv6Features() & Tag.NATT_IPV6_FOREIGN) == 0) return;
             natCallbackService.handleCallbackRequest(java.util.Arrays.copyOfRange(recv, 2, recv.length),
                     reply.address(), reply.port(), reply.obfuscator() != null, reply.socket());
         } else if (serverGossip.handle(reply.socket(), reply.address(), reply.port(), recv,
