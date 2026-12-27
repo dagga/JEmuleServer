@@ -219,7 +219,7 @@ public class Server {
     /**
      * Bit 0x01 needs every part a client uses to be of any use: the callback's 0x9F, its token (only a proof counts
      * over IPv6), the hole punch, an address to send to, and TCP + 4 listening on it. Bit 0x02 also needs the two
-     * obfuscated ports.
+     * obfuscated ports, and bit 0x04 (#158) the cross-server callback with them, as its request is always obfuscated.
      */
     static int nattIpv6Features(org.jemule.config.NatTraversalConfig nat, int port, java.util.Set<Integer> ipv6UdpPorts) {
         if (!nat.holePunch() || !nat.natCallbackToken() || nat.publicIpv6Address() == null
@@ -227,7 +227,10 @@ public class Server {
             return 0;
         }
         int features = Tag.NATT_IPV6_KEEPALIVE;
-        if (ipv6UdpPorts.contains(port + 12) && ipv6UdpPorts.contains(port + 14)) features |= Tag.NATT_IPV6_OBFUSCATED;
+        if (ipv6UdpPorts.contains(port + 12) && ipv6UdpPorts.contains(port + 14)) {
+            features |= Tag.NATT_IPV6_OBFUSCATED;
+            if (nat.crossServerEnabled()) features |= Tag.NATT_IPV6_FOREIGN;
+        }
         return features;
     }
 
@@ -236,9 +239,14 @@ public class Server {
      * extension is not offered.
      */
     public List<Tag> nattIpv6Tags() {
+        return nattIpv6Tags(Tag.NATT_IPV6_KEEPALIVE);
+    }
+
+    /** The same, only while the feature {@code required} is offered. */
+    private List<Tag> nattIpv6Tags(int required) {
         org.jemule.config.NatTraversalConfig nat = config.natTraversal(); // read once: it may be replaced meanwhile
         int features = nattIpv6Features(nat, config.port(), ipv6UdpPorts);
-        if (features == 0) return List.of();
+        if ((features & required) == 0) return List.of();
         return List.of(new Tag(Tag.TYPE_HASH, Tag.NAME_IPV6, nat.publicIpv6Address()),
                 new Tag(Tag.TYPE_INT8, Tag.NAME_NATT_IPV6, (byte) features));
     }
@@ -1856,6 +1864,8 @@ public class Server {
         tags.add(new org.jemule.protocol.Tag(org.jemule.protocol.Tag.TYPE_INTEGER, org.jemule.protocol.Tag.NAME_UDP_KEY_IP, (int) ClientState.ipToLong(client))); // IP the key is valid for
         tags.add(new org.jemule.protocol.Tag(org.jemule.protocol.Tag.TYPE_INTEGER, org.jemule.protocol.Tag.NAME_TCP_OBFUSCATION_PORT, config.port()));
         tags.add(new org.jemule.protocol.Tag(org.jemule.protocol.Tag.TYPE_INTEGER, org.jemule.protocol.Tag.NAME_UDPPORTOBFUSCATION, udpObfuscationPort()));
+        // For the clients of other servers, which only ever ask for the cross-server callback over IPv6 (#158)
+        tags.addAll(nattIpv6Tags(Tag.NATT_IPV6_FOREIGN));
 
         ByteBuffer resp = ByteBuffer.allocate(4096).order(ByteOrder.LITTLE_ENDIAN);
         resp.put(Packet.PROTOCOL_ED2K);
