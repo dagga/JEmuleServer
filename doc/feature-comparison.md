@@ -16,7 +16,7 @@ the eMule client source verifies client behavior, not the historical origin or r
 | Source lookup | Sends `GETSOURCES` (0x19) / `GETSOURCES_OBFU` (0x23); accepts `FOUNDSOURCES` (0x42) / `FOUNDSOURCES_OBFU` (0x44). | Historical origin/release coverage is not established by the client source. |
 | Tags and Boolean search | `opcodes.h` / `packets.cpp` define the client's tag types and encodings; client search code handles search requests/results. | `protocols.md` attributes `CT_EMULE_VERSION` (0xFB), extended tags and advanced Boolean search to Lugdunum; that historical attribution needs an independent source. |
 | RC4 obfuscation and ZLIB compression | The client sources implement these mechanisms; the compatibility audit records server-side interoperability issues for the audited revision. | Support by each historical Lugdunum release is not established here. |
-| JEmuleServer-specific features | The database, admin panel, filtering, partial IPv6, Kad bridge and verified server gossip/search are documented in this repository. | These client sources do not establish whether or when Lugdunum implemented comparable features. |
+| JEmuleServer-specific features | The database, admin panel, filtering, partial IPv6 (sources and LowID hole punch), Kad bridge and verified server gossip/search are documented in this repository. | These client sources do not establish whether or when Lugdunum implemented comparable features. |
 
 ## Evidence and limits
 

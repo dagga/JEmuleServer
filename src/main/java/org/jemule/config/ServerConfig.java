@@ -1131,6 +1131,7 @@ public record ServerConfig(
         props.put("natCallbackToken", String.valueOf(natTraversal.natCallbackToken()));
         props.put("natHolePunch", String.valueOf(natTraversal.natHolePunch()));
         props.put("natCallbackCrossServer", String.valueOf(natTraversal.natCallbackCrossServer()));
+        props.put("publicIpv6", natTraversal.publicIpv6());
         props.put("ipv6Sources", String.valueOf(ipv6Sources));
         props.put("obfuscatedFirewallCheck", String.valueOf(obfuscatedFirewallCheck));
         props.put("welcomeMessage", welcomeMessage);

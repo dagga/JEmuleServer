@@ -162,7 +162,9 @@ public enum ConfigParameter {
     NAT_HOLE_PUNCH("natHolePunch", Type.BOOLEAN, Scope.HOT, 0, 0,
             "ed2k-server LowID hole punch (0x60 / 0x61 / 0x62) and its hole-punch extension between two LowID clients of this server (new logins, needs natCallback)"),
     NAT_CALLBACK_CROSS_SERVER("natCallbackCrossServer", Type.BOOLEAN, Scope.HOT, 0, 0,
-            "NAT callback for clients of other servers (0xA6 with requester ID 0, UDP flag 0x100000); needs natCallback");
+            "NAT callback for clients of other servers (0xA6 with requester ID 0, UDP flag 0x100000); needs natCallback"),
+    PUBLIC_IPV6("publicIpv6", Type.STRING, Scope.HOT, 0, 0,
+            "Public IPv6 address of this server, the one it sends from: announces the LowID hole punch over IPv6 (empty = off; new logins, needs natCallback, natCallbackToken and natHolePunch)");
 
     /** Value type of a parameter, with its parsing and formatting rules. */
     public enum Type {
@@ -271,7 +273,8 @@ public enum ConfigParameter {
             case PORT, PUBLIC_IP, MAX_USERS, MAX_PACKET_SIZE, FLOOD_MAX_REQUESTS_PER_SECOND,
                  TCP_KEEP_ALIVE_TIMEOUT_IN_SECONDS, HEARTBEAT_INTERVAL_SECONDS, LOW_ID_CHECK_TIMEOUT_SECONDS,
                  OBFUSCATED_FIREWALL_CHECK, IPV6_SOURCES -> Category.CLIENTS;
-            case NAT_CALLBACK, NAT_CALLBACK_TOKEN, NAT_HOLE_PUNCH, NAT_CALLBACK_CROSS_SERVER -> Category.NAT;
+            case NAT_CALLBACK, NAT_CALLBACK_TOKEN, NAT_HOLE_PUNCH, NAT_CALLBACK_CROSS_SERVER,
+                 PUBLIC_IPV6 -> Category.NAT;
             case MAX_FILES, MAX_FILES_PER_USER, MAX_SOURCES_PER_FILE, FILE_RETENTION_DAYS, SOURCE_COUNT_MAX_AGE_DAYS,
                  INDEX_REFRESH_SECONDS, OFFER_FILES_V1_ENABLED, OFFER_FILES_BATCH_MAX, OFFER_FILES_MIN_INTERVAL_MS,
                  OFFER_FILES_GLOBAL_RECORDS_PER_SEC -> Category.FILES;
@@ -426,6 +429,12 @@ public enum ConfigParameter {
                         throw new IllegalArgumentException(key + " must be an http(s) URL or empty");
                     }
                     java.net.URI.create(url); // throws when malformed
+                }
+            }
+            case "publicIpv6" -> {
+                if (!value.isBlank() && NatTraversalConfig.parsePublicIpv6(value) == null) {
+                    throw new IllegalArgumentException(key + " must be a global unicast IPv6 address (2000::/3), without"
+                            + " brackets nor prefix length, or empty, got '" + value + "'");
                 }
             }
             case "bannedClientNicks" -> {

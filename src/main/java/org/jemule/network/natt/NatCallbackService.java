@@ -26,7 +26,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.DatagramSocket;
+import java.net.Inet6Address;
 import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
@@ -51,7 +53,8 @@ import java.util.function.Predicate;
  *   <li>Keepalive: UDP {@code 0x9F <user hash 16>} from the client UDP socket. Believed only from the client's login
  *   IP; its source is the client's public UDP endpoint, kept {@link #KEEPALIVE_TTL_MS} ({@link #endpointOf}). With
  *   natCallbackToken, the proof of the session token ({@link KeepaliveToken}) is believed from any address
- *   ({@link #acceptKeepalive}).</li>
+ *   ({@link #acceptKeepalive}). Over IPv6 only that proof is believed; it gives the client's IPv6 endpoint, kept apart
+ *   for the IPv6 hole punch ({@link #acceptKeepalive6}, ed2k-server#69).</li>
  *   <li>Request: UDP {@code 0xA6 <target ID 4><requester ID 4>}, server-key obfuscated, sent from the client UDP
  *   socket to the server's obfuscation UDP port: its source is the requester's UDP endpoint.</li>
  *   <li>Notice to the target: {@code <requester IP 4><requester UDP port 2><requester ID 4><crypt 1>[<user hash 16>]},
@@ -61,8 +64,9 @@ import java.util.function.Predicate;
  *   the reverse 0xA6, which brings it the target's endpoint).</li>
  * </ol>
  * Requester ID 0 marks the cross-server form, {@code <target ID 4><0 4>[<crypt 1>[<user hash 16>]]}, served by
- * {@link CrossServerCallback} when natCallbackCrossServer is on ({@link #handleForeignRequest}); a same-server notice never carries it, since LowIDs start at 1. Only IPv4 endpoints are handed out: a client logged in over IPv6 can neither ask (its
- * datagrams never match its login IPv4) nor be answered by UDP.
+ * {@link CrossServerCallback} when natCallbackCrossServer is on ({@link #handleForeignRequest}); a same-server notice
+ * never carries it, since LowIDs start at 1. The callback between two clients of this server hands out IPv4 endpoints
+ * only: a client logged in over IPv6 can ask only from the IPv4 of its last proven 0x9F, and is never answered by UDP.
  * Every refusal is silent, as on eserver: a requester cannot tell an unknown target from a lost datagram.
  * <p>
  * With natHolePunch, the same sessions and keepalives also serve ed2k-server's LowID hole punch (TCP 0x60 / 0x61 /
@@ -154,6 +158,11 @@ public final class NatCallbackService {
         volatile int udpPort;
         /** Last accepted 0x9F. */
         volatile Seen keepalive;
+        /**
+         * Last accepted proof 0x9F over IPv6, apart from {@link #keepalive}: it never changes the IPv4 endpoint nor
+         * {@link #udpPort}.
+         */
+        volatile Seen keepalive6;
         /** Last 0xA6 sent by this client from its login address. */
         volatile Seen request;
         /** Whether an obfuscated 0x9F was believed: from then on a plain user hash alone is not. */
@@ -195,6 +204,8 @@ public final class NatCallbackService {
     private final LongAdder proofsOtherIp = new LongAdder();
     private final LongAdder proofsBad = new LongAdder();
     private final LongAdder proofsReplayed = new LongAdder();
+    private final LongAdder proofsV6 = new LongAdder();
+    private final LongAdder keepalivesV6NoProof = new LongAdder();
     private final LongAdder tokenFormsIgnored = new LongAdder();
     private final LongAdder keepalivesAccepted = new LongAdder();
     private final LongAdder keepalivesIgnored = new LongAdder();
@@ -468,6 +479,25 @@ public final class NatCallbackService {
         return seen.endpoint();
     }
 
+    /** The IPv6 UDP endpoint of {@code session}'s last proof 0x9F over IPv6, if younger than {@link #KEEPALIVE_TTL_MS}; else null. */
+    UdpEndpoint freshKeepalive6(Session session) {
+        Seen seen = session.keepalive6;
+        if (seen == null || clock.getAsLong() - seen.at() > KEEPALIVE_TTL_MS) return null;
+        return seen.endpoint();
+    }
+
+    /**
+     * Records an accepted proof 0x9F of {@code lowId} from the IPv6 endpoint {@code ip:port}, without any check. It fills
+     * the IPv6 slot only: the IPv4 endpoint, the announced UDP port and the requests waiting for an IPv4 0x9F are left
+     * as they are (ed2k-server#69). An IPv4-mapped address is an IPv4 one and never fills it.
+     */
+    void onKeepalive6(long lowId, InetAddress ip, int port) {
+        Session session = sessions.get(lowId);
+        InetAddress address = unmapped(ip);
+        if (session == null || !(address instanceof Inet6Address) || port < 1 || port > 0xFFFF) return;
+        session.keepalive6 = new Seen(new UdpEndpoint(address, port), clock.getAsLong(), null);
+    }
+
     /**
      * Records an accepted keepalive of {@code lowId} from {@code ip:port}, without any check: {@link #handleKeepalive}
      * decides what is believed. Nothing for a client that is not registered. A session that announced no UDP port
@@ -485,8 +515,8 @@ public final class NatCallbackService {
 
     /**
      * UDP 0x9F (OP_NATT_KEEPALIVE) {@code <user hash 16>[<counter 4><mac 16>]} from {@code ip:port}, payload after
-     * the opcode. The
-     * session is found by its user hash; {@link #acceptKeepalive} decides whether it is believed.
+     * the opcode. The session is found by its user hash; {@link #acceptKeepalive} decides whether it is believed, and
+     * {@link #acceptKeepalive6} over IPv6, where it fills the IPv6 slot and does nothing else.
      *
      * @return whether it was accepted
      */
@@ -494,22 +524,30 @@ public final class NatCallbackService {
         if (!enabled.getAsBoolean() || payload == null || payload.length < HASH_LENGTH || port < 1 || port > 0xFFFF) {
             return false;
         }
+        InetAddress source = unmapped(ip);
+        boolean ipv6 = source instanceof Inet6Address;
         Session session = byHash.get(HashKey.of(payload, 0));
-        if (session == null || !acceptKeepalive(session, payload, ip, obfuscated)) {
+        if (session == null || !(ipv6 ? acceptKeepalive6(session, payload, source)
+                : acceptKeepalive(session, payload, source, obfuscated))) {
             keepalivesIgnored.increment();
-            log.debug("NAT keepalive from {}:{} ignored", ip.getHostAddress(), port);
+            log.debug("NAT keepalive from {}:{} ignored", source.getHostAddress(), port);
             return false;
         }
         keepalivesAccepted.increment();
-        onKeepalive(session.lowId, ip, port);
+        if (ipv6) {
+            // Those waiting for a 0x9F want an IPv4 endpoint: they keep waiting, as on ed2k-server
+            onKeepalive6(session.lowId, source, port);
+            return true;
+        }
+        onKeepalive(session.lowId, source, port);
         // An extension coordination waiting for this client's fresh port goes ahead
         holePunch.keepaliveAccepted(session);
         return true;
     }
 
     /**
-     * Whether a 0x9F of {@code session} is believed (ed2k-server 0.9.88, issue 40 of andrey23127/ed2k-server; aMule
-     * master a6d6290be0, docs/NAT_T_Protocol.md, "Split TCP and UDP exit"):
+     * Whether a 0x9F of {@code session} over IPv4 is believed (ed2k-server 0.9.88, issue 40 of
+     * andrey23127/ed2k-server; aMule master a6d6290be0, docs/NAT_T_Protocol.md, "Split TCP and UDP exit"):
      * <ul>
      *   <li>the proof of the session token, {@code <user hash 16><counter 4 LE><mac 16>} ({@link KeepaliveToken}),
      *   from a session holding one while natCallbackToken is on: believed from any IPv4, plain or obfuscated, when the
@@ -525,22 +563,10 @@ public final class NatCallbackService {
     boolean acceptKeepalive(Session session, byte[] payload, InetAddress ip, boolean obfuscated) {
         long source = ClientState.ipToLong(ip);
         boolean loginIp = source != 0 && source == ClientState.ipToLong(session.client.address());
-        int connectionId = session.client.connectionId();
-        if (payload.length == KeepaliveToken.PROOF_SIZE && tokenEnabled.getAsBoolean() && tokens.holds(connectionId)) {
-            KeepaliveToken.Verdict verdict = tokens.verify(connectionId, payload);
-            switch (verdict) {
-                case ACCEPTED -> {
-                    proofs.increment();
-                    if (!loginIp) proofsOtherIp.increment();
-                }
-                case REPLAY -> proofsReplayed.increment();
-                default -> proofsBad.increment();
-            }
-            if (verdict != KeepaliveToken.Verdict.ACCEPTED) {
-                log.debug("NAT keepalive proof of LowID {} from {}: {}", session.lowId, ip.getHostAddress(), verdict);
-            }
-            // Only IPv4 endpoints are handed out
-            return verdict == KeepaliveToken.Verdict.ACCEPTED && source != 0;
+        if (carriesProof(session, payload)) {
+            if (!verifyProof(session, payload, ip)) return false;
+            if (!loginIp) proofsOtherIp.increment();
+            return true;
         }
         if (payload.length == TOKEN_FORM_SIZE) tokenFormsIgnored.increment();
         if (!loginIp) return false;
@@ -552,15 +578,68 @@ public final class NatCallbackService {
     }
 
     /**
-     * The 0x9F counters of ed2k-server 0.9.88: proofs believed, believed from another IP than the login's, bad ones,
-     * replayed ones, and 0.9.87 token forms read as the user hash alone.
+     * Whether a 0x9F of {@code session} over IPv6 is believed (#157, ed2k-server#69): only the proof of the session
+     * token, from any IPv6 address, plain or obfuscated. Its counter is the one of the IPv4 proofs, so that a proof
+     * seen over one family cannot be played again over the other. The user hash alone and the 0.9.87 token form are
+     * ignored, even from the IPv6 address the client logged in from; so is a proof that cannot be checked, without
+     * natCallbackToken or a session token.
+     */
+    boolean acceptKeepalive6(Session session, byte[] payload, InetAddress ip) {
+        if (carriesProof(session, payload)) {
+            if (!verifyProof(session, payload, ip)) return false;
+            proofsV6.increment();
+            return true;
+        }
+        if (payload.length == TOKEN_FORM_SIZE) tokenFormsIgnored.increment();
+        keepalivesV6NoProof.increment();
+        return false;
+    }
+
+    /** Whether {@code payload} is a proof 0x9F that can be checked: natCallbackToken on and a session token drawn. */
+    private boolean carriesProof(Session session, byte[] payload) {
+        return payload.length == KeepaliveToken.PROOF_SIZE && tokenEnabled.getAsBoolean()
+                && tokens.holds(session.client.connectionId());
+    }
+
+    /** Checks and counts a proof 0x9F of {@code session}; a good one uses up its counter, for IPv4 and IPv6 alike. */
+    private boolean verifyProof(Session session, byte[] payload, InetAddress ip) {
+        KeepaliveToken.Verdict verdict = tokens.verify(session.client.connectionId(), payload);
+        switch (verdict) {
+            case ACCEPTED -> proofs.increment();
+            case REPLAY -> proofsReplayed.increment();
+            default -> proofsBad.increment();
+        }
+        if (verdict == KeepaliveToken.Verdict.ACCEPTED) return true;
+        log.debug("NAT keepalive proof of LowID {} from {}: {}", session.lowId, ip.getHostAddress(), verdict);
+        return false;
+    }
+
+    /**
+     * {@code ip}, as an IPv4 address when it is an IPv4-mapped IPv6 one. Java's sockets and lookups already give those
+     * as IPv4, but {@link Inet6Address#getByAddress(String, byte[], int)} does not.
+     */
+    private static InetAddress unmapped(InetAddress ip) {
+        if (!(ip instanceof Inet6Address)) return ip;
+        try {
+            return InetAddress.getByAddress(ip.getAddress());
+        } catch (UnknownHostException e) {
+            throw new IllegalStateException("16-byte address refused", e); // only for another length
+        }
+    }
+
+    /**
+     * The 0x9F counters of ed2k-server: proofs believed (over IPv4 and IPv6), believed from another IPv4 than the
+     * login's, believed over IPv6, bad ones, replayed ones, IPv6 keepalives ignored for want of a proof, and 0.9.87
+     * token forms read as the user hash alone.
      */
     public Map<String, Long> keepaliveCounters() {
         Map<String, Long> counters = new LinkedHashMap<>();
         counters.put("proof", proofs.sum());
         counters.put("proof_other_ip", proofsOtherIp.sum());
+        counters.put("proof_v6", proofsV6.sum());
         counters.put("proof_bad", proofsBad.sum());
         counters.put("proof_replay", proofsReplayed.sum());
+        counters.put("v6_no_proof", keepalivesV6NoProof.sum());
         counters.put("token_form_ignored", tokenFormsIgnored.sum());
         return counters;
     }
@@ -686,9 +765,9 @@ public final class NatCallbackService {
     }
 
     /**
-     * Everything the console ({@code nat}) and the admin panel show: the options, the sessions, the 0x9F keepalives and
-     * their proofs, the 0xA6 callback requests, the hole punch and the cross-server callback, by outcome, since the
-     * start.
+     * Everything the console ({@code nat}) and the admin panel show: the options, the sessions (and those with a fresh
+     * IPv6 endpoint), the 0x9F keepalives and their proofs, the 0xA6 callback requests, the hole punch and the
+     * cross-server callback, by outcome, since the start.
      */
     public Map<String, Object> stats() {
         Map<String, Object> stats = new LinkedHashMap<>();
@@ -698,6 +777,7 @@ public final class NatCallbackService {
         stats.put("crossServerEnabled", crossServerEnabled.getAsBoolean());
         stats.put("sessions", sessions.size());
         stats.put("lugdunumSessions", sessions.values().stream().filter(s -> s.lugdunum).count());
+        stats.put("ipv6Endpoints", sessions.values().stream().filter(s -> freshKeepalive6(s) != null).count());
         stats.put("keepalivesAccepted", keepalivesAccepted.sum());
         stats.put("keepalivesIgnored", keepalivesIgnored.sum());
         stats.put("keepaliveProofs", keepaliveCounters());
