@@ -1602,6 +1602,9 @@ public class Server {
             int challenge = recv.length >= 6 ? ByteBuffer.wrap(recv, 2, 4).order(ByteOrder.LITTLE_ENDIAN).getInt() : 0;
             sendUdp(reply, buildServerDescPacket(challenge, reply.address()), "DESC");
         } else if (opcode == NatOpcodes.OP_NATT_KEEPALIVE) { // <user hash 16>, plain to port+4 or obfuscated
+            // Over IPv6 only while that is offered: otherwise no IPv6 endpoint is kept, so none is ever handed out (#157)
+            if (reply.address() instanceof java.net.Inet6Address
+                    && (nattIpv6Features() & Tag.NATT_IPV6_KEEPALIVE) == 0) return;
             natCallbackService.handleKeepalive(java.util.Arrays.copyOfRange(recv, 2, recv.length), reply.address(),
                     reply.port(), reply.obfuscator() != null);
         } else if (opcode == NatOpcodes.OP_NAT_CALLBACKREQUEST) { // <target ID 4><requester ID 4>, obfuscated

@@ -160,6 +160,36 @@ class NattIpv6AnnounceTest {
         }
     }
 
+    /** An IPv6 0x9F counts only while the extension is offered: without it no 0x61 can ever carry an IPv6 endpoint. */
+    @Test
+    void anIpv6KeepaliveIsIgnoredWhileTheExtensionIsNotOffered() throws Exception {
+        ServerConfig config = editable(new NatTraversalConfig(true, true, true));
+        server = new Server(config, new ClientFactory());
+        server.ipv6UdpPorts.addAll(ALL_PORTS);
+        FakeContext ctx = context(config);
+        List<Tag> tags = identTags(login(ctx, EMULE_DEFAULT_SRVCAPS | ClientState.SRVCAP_NATTRAVERSAL));
+        byte[] token = (byte[]) NatKeepaliveTokenTest.tag(tags, Tag.NAME_NATT_TOKEN).value();
+
+        keepalive6(ctx.getState().userHash(), token, 1);
+        assertEquals(0L, server.getNatCallbackService().stats().get("ipv6Endpoints"), "publicIpv6 empty");
+
+        assertTrue(server.updateConfig(Map.of("publicIpv6", ADDRESS)).success());
+        keepalive6(ctx.getState().userHash(), token, 2);
+        assertEquals(1L, server.getNatCallbackService().stats().get("ipv6Endpoints"));
+    }
+
+    void keepalive6(byte[] userHash, byte[] token, int counter) throws Exception {
+        byte[] signed = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN).put(userHash).putInt(counter).array();
+        javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+        mac.init(new javax.crypto.spec.SecretKeySpec(token, "HmacSHA256"));
+        byte[] datagram = ByteBuffer.allocate(2 + 36).put(Packet.PROTOCOL_ED2K)
+                .put(org.jemule.network.natt.NatOpcodes.OP_NATT_KEEPALIVE).put(signed).put(mac.doFinal(signed), 0, 16).array();
+        var m = Server.class.getDeclaredMethod("handleUdp", DatagramSocket.class, DatagramPacket.class);
+        m.setAccessible(true);
+        m.invoke(server, new SourcesCompatibilityTest.CapturingDatagramSocket(),
+                new DatagramPacket(datagram, datagram.length, InetAddress.getByName("2001:db8:7:8::1"), 40000));
+    }
+
     /** A datagram from {@code from} to the server's UDP port {@code localPort}, and its one answer, sent back there. */
     byte[] exchange(byte[] request, int localPort, String from) throws Exception {
         SourcesCompatibilityTest.CapturingDatagramSocket cds = new SourcesCompatibilityTest.CapturingDatagramSocket() {
