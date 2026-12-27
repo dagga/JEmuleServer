@@ -1322,6 +1322,36 @@ public class Server {
         });
     }
 
+    /** Handles one datagram, and may fail to answer it. */
+    @FunctionalInterface
+    interface UdpHandler {
+        void handle(java.net.DatagramPacket packet) throws IOException;
+    }
+
+    /**
+     * Receives on {@code socket}, which has a read timeout, while {@code running}. A datagram that cannot be handled or
+     * answered is dropped alone: only a failure of the socket itself ends the loop, for the caller to bind it again.
+     */
+    static void serveUdp(java.net.DatagramSocket socket, java.util.function.BooleanSupplier running, UdpHandler handler)
+            throws IOException {
+        byte[] buf = new byte[4096];
+        while (running.getAsBoolean()) {
+            java.net.DatagramPacket p = new java.net.DatagramPacket(buf, buf.length);
+            try {
+                socket.receive(p);
+            } catch (java.net.SocketTimeoutException e) {
+                continue; // check 'running'
+            }
+            try {
+                handler.handle(p);
+            } catch (IOException e) {
+                log.debug("UDP answer to {}:{} not sent: {}", p.getAddress(), p.getPort(), e.getMessage());
+            } catch (RuntimeException e) {
+                log.warn("UDP packet from {}:{} dropped: {}", p.getAddress(), p.getPort(), e.toString());
+            }
+        }
+    }
+
     private void startUdpResponder() {
         // UDP on the TCP port, port + 4 (eMule's), port + 12 (crypt pings and obfuscated UDP) and port + 14 (the
         // obfuscated server-to-server port of Lugdunum, which sends its obfuscated gossip there)
@@ -1380,16 +1410,8 @@ public class Server {
                         boundUdpSockets.put(bindPort, ds);
 
                         ds.setSoTimeout(1000);
-                        byte[] buf = new byte[4096];
-                        while (running) {
-                            try {
-                                java.net.DatagramPacket p = new java.net.DatagramPacket(buf, buf.length);
-                                ds.receive(p);
-                                handleUdp(ds, p);
-                            } catch (java.net.SocketTimeoutException e) {
-                                // Timeout, check 'running'
-                            }
-                        }
+                        final java.net.DatagramSocket socket = ds;
+                        serveUdp(socket, () -> running, p -> handleUdp(socket, p));
                     } catch (IOException e) {
                         if (running) {
                             log.error("UDP Error on port {} (retrying in 5s): {}", bindPort, e.getMessage());
