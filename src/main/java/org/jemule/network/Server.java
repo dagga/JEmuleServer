@@ -1380,16 +1380,7 @@ public class Server {
                         boundUdpSockets.put(bindPort, ds);
 
                         ds.setSoTimeout(1000);
-                        byte[] buf = new byte[4096];
-                        while (running) {
-                            try {
-                                java.net.DatagramPacket p = new java.net.DatagramPacket(buf, buf.length);
-                                ds.receive(p);
-                                handleUdp(ds, p);
-                            } catch (java.net.SocketTimeoutException e) {
-                                // Timeout, check 'running'
-                            }
-                        }
+                        runUdpLoop(ds);
                     } catch (IOException e) {
                         if (running) {
                             log.error("UDP Error on port {} (retrying in 5s): {}", bindPort, e.getMessage());
@@ -1408,6 +1399,29 @@ public class Server {
                     }
                 }
             });
+        }
+    }
+
+    /**
+     * Receives and answers UDP datagrams until {@link #running} is cleared or the socket itself fails.
+     * An {@link IOException} while handling one packet (for example, an answer that cannot be sent) is logged
+     * and dropped so the port stays open for the other clients.
+     */
+    void runUdpLoop(java.net.DatagramSocket ds) throws IOException {
+        byte[] buf = new byte[4096];
+        while (running) {
+            java.net.DatagramPacket p = new java.net.DatagramPacket(buf, buf.length);
+            try {
+                ds.receive(p);
+            } catch (java.net.SocketTimeoutException e) {
+                // Timeout, check 'running'
+                continue;
+            }
+            try {
+                handleUdp(ds, p);
+            } catch (IOException e) {
+                log.debug("UDP reply to {}:{} failed: {}", p.getAddress(), p.getPort(), e.getMessage());
+            }
         }
     }
 
