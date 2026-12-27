@@ -10,22 +10,26 @@ This document explains how JEmuleServer handles IPv6 and what to expect from it.
 - **Connections**: an IPv6 client can connect, log in, publish its files and search.
 - **IPv6 sources** (opt-in, `ipv6Sources`): a client that is LowID on IPv4 but reachable on a public IPv6 address is
   given as an IPv6 source to the clients that can read one. See section 3.
+- **IPv6 hole punch** (opt-in, `publicIpv6`): two LowID clients of this server learn each other's IPv6 UDP endpoint
+  and meet over IPv6. See section 4.
 
 ## 2. Protocol limits
 
 The classic ed2k protocol only carries 4-byte IPv4 addresses: client IDs, sources (`OP_FOUNDSOURCES`,
-`OP_GLOBFOUNDSOURCES`), callbacks and the server address (`OP_SERVERIDENT`). Only the IPv6 source extension below adds
-IPv6 addresses, and only to the source answers of the clients that announce it. As a consequence:
+`OP_GLOBFOUNDSOURCES`), callbacks and the server address (`OP_SERVERIDENT`). Only the two extensions below add IPv6
+addresses, and only for the clients that speak them: IPv6 source records (section 3) and the IPv6 hole punch
+(section 4). As a consequence:
 
 - An IPv6 client always gets a **LowID**: its address cannot be its ID. Like any LowID, it is returned as a source
   and other clients reach it through a callback (`OP_CALLBACKREQUESTED` asks it to connect to the requester's IPv4
   address, so it needs IPv4 connectivity as well).
 - An IPv6 client **cannot request callbacks**: the callback carries the requester's address, which must be IPv4.
-  It can download from HighID sources only.
+  It can download from HighID sources only, except through the extensions below.
 - The **IP filter** only applies to IPv4 clients (including IPv4-mapped IPv6 addresses): `ipfilter.dat` describes
   IPv4 ranges only.
 - The server announces an **IPv4 address** in `OP_SERVERIDENT`: the configured `publicIp` if it is IPv4, otherwise
-  an auto-detected IPv4 address, or the IPv4 address the client connected to.
+  an auto-detected IPv4 address, or the IPv4 address the client connected to. Its IPv6 address is only in the tag
+  `ST_IPV6` of the IPv6 hole punch (section 4).
 
 ## 3. IPv6 sources
 
@@ -49,8 +53,9 @@ IPv6 address. The setting applies to new logins.
 | server → client | `OP_FOUNDSOURCES` record | `<0xFFFFFFFF 4><port 2><IPv6 16>` | an IPv6 source |
 | server → client | `OP_FOUNDSOURCES_OBFU` record | `<0xFFFFFFFF 4><port 2><crypt options 1>[<user hash 16>]<IPv6 16>` | an IPv6 source; the address is always last, after the obfuscation fields |
 
-The 3 flags are announced together when the option is on. The server does not announce its own IPv6 address
-(`ST_IPV6`): clients connect to it over IPv4.
+The 3 flags are announced together when the option is on. This extension does not announce the server's own IPv6
+address (`ST_IPV6`, the same tag number `0xAE` in `OP_SERVERIDENT`): only the IPv6 hole punch does (section 4), and
+clients connect to the server over IPv4.
 
 ### Dial-back
 
@@ -107,9 +112,60 @@ answers to another server (relay mode, index update), not the server gossip. The
 server, so it is never sent IPv6 records; a source answer carrying one anyway (relay `OP_FOUNDSOURCES`,
 `OP_GLOBFOUNDSOURCES`) is read up to that record, which is dropped with the rest of the answer.
 
-## 4. Tests
+## 4. IPv6 hole punch
+
+Two LowIDs behind stateful IPv6 firewalls can meet over IPv6 only if both punch at about the same time, so each must
+learn the other's IPv6 UDP endpoint from the server. It helps most behind a carrier NAT, where the IPv4 punch often
+fails while native IPv6 keeps the port. This is ed2k-server's IPv6 extension of the LowID hole punch
+([andrey23127/ed2k-server#69](https://github.com/andrey23127/ed2k-server/issues/69), its README, "IPv6 UDP hole
+punch"), which aMule master, eMuleQt and eNode-go speak (#157). It is off by default, and independent of
+`ipv6Sources`.
+
+### Requirements
+
+- `publicIpv6` set to the public IPv6 address of the server, a global unicast address (`2000::/3`). It is never
+  detected; empty, or any other address (ignored with a warning), the extension is off.
+- **`publicIpv6` must be the address the host sends from.** The UDP sockets are bound to the wildcard, so the system
+  picks the source address of the answers. A client sends to `publicIpv6`, and its firewall drops an answer coming from
+  another address. On a host with several IPv6 addresses (privacy addresses, several prefixes), check with
+  `ip -6 route get 2001:4860:4860::8888`: the address after `src` is the one to configure.
+- `natCallback`, `natCallbackToken` and `natHolePunch` on: over IPv6 only a `0x9F` proven with the session token
+  counts.
+- UDP ports TCP + 4, TCP + 12 and TCP + 14 (4665, 4673 and 4675 with the default port) open **over IPv6** in the
+  firewall of the host and in the one of the hosting provider, if any: rules made for IPv4 often leave IPv6 closed.
+- A JVM and a system with IPv6. With `-Djava.net.preferIPv4Stack=true` (as `./gradlew run` sets it) the UDP ports are
+  bound over IPv4 and nothing is announced.
+
+### Wire
+
+| Direction | Element | Value | Meaning |
+|---|---|---|---|
+| server → client | `OP_SERVERIDENT` tag `ST_IPV6` | `0xAE`, `TAGTYPE_HASH`, 16 raw bytes | `publicIpv6`, where the client sends its `0x9F` |
+| server → client | `OP_SERVERIDENT` tag `ST_NATT_IPV6` | `0xA7`, uint8 bit mask | `0x01`: the proof `0x9F` is taken over IPv6 and `0x61` may have 54 bytes; `0x02`: obfuscated UDP is taken over IPv6 |
+| client → server, UDP over IPv6 | `0x9F` `OP_NATT_KEEPALIVE` | `<user hash 16><counter 4><mac 16>` | the proof form only, plain to TCP + 4, or obfuscated to TCP + 12 or TCP + 14 |
+| server → client, TCP | `0x61` `OP_LOWID_HOLEPUNCH_INFO` | the 36 bytes known over IPv4, then `<peer IPv6 16><peer IPv6 UDP port 2>` at offset 36 | 54 bytes, when both sides have a fresh IPv6 endpoint |
+
+- **Announcement.** The two tags go together, only to a client that gets the session token (`ST_NATT_TOKEN`): an
+  unsolicited tag makes some mods drop the connection. Bit `0x01` needs TCP + 4 bound over IPv6, bit `0x02` also
+  TCP + 12 and TCP + 14.
+- **Keepalive.** An accepted proof fills an IPv6 slot of the session (address, port, time), kept 600 s, and never
+  changes the IPv4 endpoint nor the announced UDP port. The counter is shared by both families, so a proof seen over
+  one cannot be played again over the other. The user hash alone is never believed over IPv6.
+- **`0x61`.** With one IPv6 endpoint or none, the pair gets the same 30 or 36 bytes as before. In the 54-byte form the
+  reader's own IPv4 endpoint (bytes 30 to 35) is always written, as zeros without a fresh IPv4 `0x9F`, so that offset
+  36 never moves. Two clients with a fresh IPv6 endpoint need no IPv4 one: the peer's IPv4 address is then zero, and the
+  `0x62` reasons 4 and 5 do not apply to them.
+- **Obfuscation.** The server UDP key of an IPv6 client comes from its /64 (the first 8 bytes of its address), so it
+  survives a change of temporary address. The client gets it over IPv6 like over IPv4: from the status reply (`0x97`)
+  of a request to TCP + 4 or of a crypt ping to TCP + 12.
+
+The console `nat` command and the panel's "NAT traversal" tile count the proofs taken over IPv6 and the 54-byte
+`0x61`.
+
+## 5. Tests
 
 Integration tests use `InetAddress.getLoopbackAddress()`, so they pass whether the loopback is `127.0.0.1` or `::1`.
-The dial-back tests use `::1` and are skipped when the JVM or the host has no IPv6.
+The dial-back tests use `::1` and are skipped when the JVM or the host has no IPv6. So is `NattIpv6EndToEndTest`, which
+runs the IPv6 hole punch against a real server, with TCP and UDP sockets on the loopback addresses.
 `FirewallCheckerTest` dials a test client that requires the crypt layer over `127.0.0.1` and `::1`; that client plays
 the receiving side of the obfuscated handshake, written from eMule's protocol description.

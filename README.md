@@ -118,7 +118,8 @@ JVM options used by the server:
   prefer IPv4 (i.e. do not use `-Djava.net.preferIPv4Stack=true`) if you expect IPv6 connectivity. The ed2k protocol
   only carries IPv4 addresses: IPv6 clients get a LowID and cannot request callbacks. With `ipv6Sources` (off by
   default), the IPv6 address a LowID client proves reachable is given as a source to the clients that read IPv6
-  source records, as aMule and eMuleQt do (see [IPv6](doc/ipv6.md)).
+  source records, as aMule and eMuleQt do; with `publicIpv6` (empty by default), two LowID clients can meet over IPv6
+  (see [IPv6](doc/ipv6.md)).
 - `[config_file]`: Optional, path to a custom configuration file (defaults to `server.properties` if present).
 - `[port]`: Optional, overrides the port defined in the configuration.
 
@@ -669,6 +670,13 @@ sent no `0x9F` in its session, it also gets a `0x37` with the requester's endpoi
 ed2k-server's bridge does; not when one side requires the crypt layer and the two cannot use it. Requests share the
 callback's limits.
 
+With `publicIpv6` set as well (empty by default, needs the three options above), the hole punch also runs over IPv6
+(ed2k-server's extension, spoken by aMule master and eMuleQt). The server announces that address in `OP_SERVERIDENT`
+(`0xAE`, with the feature bits in `0xA7`) to the clients that get the token. A client then sends its proven `0x9F` over
+IPv6 too, and when both sides did in the last 10 minutes, the `0x61` grows to 54 bytes with the peer's IPv6 address and
+UDP port. `publicIpv6` must be the address the host sends from, and UDP on port + 4, port + 12 and port + 14 must be
+open over IPv6. See [doc/ipv6.md](doc/ipv6.md#4-ipv6-hole-punch).
+
 With `natCallbackCrossServer=true` as well (off by default), a client logged in to another server may ask this
 server to wake one of these LowIDs (`0xA6` with requester ID 0, ed2k-server's cross-server NAT callback), announced
 with `0x100000` in the UDP flags. The requester gets the target's UDP endpoint only when the target announced the
@@ -983,6 +991,9 @@ sudo firewall-cmd --list-ports
 ```
 
 *Note: Don't forget to also configure Port Forwarding on your router/internet box if necessary.*
+
+These commands open the ports over IPv4 and IPv6. The hole punch over IPv6 (`publicIpv6`) needs UDP 4665, 4673 and 4675
+reachable over IPv6: check the hosting provider's own firewall too, whose rules may cover IPv4 only.
 
 ## Features Comparison
 
