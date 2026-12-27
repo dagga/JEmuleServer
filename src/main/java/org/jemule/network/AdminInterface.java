@@ -701,7 +701,8 @@ public class AdminInterface implements Runnable {
                 + ", token " + onOff(stats.get("tokenEnabled"))
                 + ", hole punch " + onOff(stats.get("holePunchEnabled"))
                 + ", cross-server " + onOff(stats.get("crossServerEnabled")));
-        out().println("Sessions: " + stats.get("sessions") + " (" + stats.get("lugdunumSessions") + " with 0x1000)");
+        out().println("Sessions: " + stats.get("sessions") + " (" + stats.get("lugdunumSessions") + " with 0x1000, "
+                + stats.get("ipv6Endpoints") + " with a fresh IPv6 endpoint)");
         out().println("0x9F keepalives: " + stats.get("keepalivesAccepted") + " accepted, "
                 + stats.get("keepalivesIgnored") + " ignored; proofs " + counts(stats.get("keepaliveProofs")));
         out().println("0xA6 callback requests: " + counts(stats.get("callbackRequests")));

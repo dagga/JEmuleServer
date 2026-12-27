@@ -107,7 +107,7 @@ function Figures({ o }: { o: Obj }) {
   const iu: Obj = o.serverIndexUpdate ?? {}, r: Obj = o.relay ?? {}, rf: Obj = o.relayFeed ?? {}, rr: Obj = o.relayFeedReceived ?? {};
   const protection: Obj = o.protection ?? {}, database: Obj = o.database ?? {};
   const nat: Obj = o.natTraversal ?? {}, proofs: Obj = nat.keepaliveProofs ?? {}, cb: Obj = nat.callbackRequests ?? {};
-  const hp: Obj = nat.holePunch ?? {}, xs: Obj = nat.crossServer ?? {};
+  const hp: Obj = nat.holePunch ?? {};
   const sum = (m: Obj) => Object.values(m).reduce((a: number, n) => a + (typeof n === 'number' ? n : 0), 0);
 
   // The index is full at maxFiles or when the live heap reaches the guard, whichever comes first
@@ -221,13 +221,15 @@ function Figures({ o }: { o: Obj }) {
             ? <State level="good" label={'Callback' + (nat.tokenEnabled ? ', token' : '') + (nat.holePunchEnabled ? ', hole punch' : '')
               + (nat.crossServerEnabled ? ', cross-server' : '')} />
             : <Disabled>Disabled (natCallback)</Disabled>}
-          sub={'LowID sessions (' + fmt(nat.lugdunumSessions || 0) + ' with 0x1000) · 0x9F keepalives: '
+          sub={'LowID sessions (' + fmt(nat.lugdunumSessions || 0) + ' with 0x1000, ' + fmt(nat.ipv6Endpoints || 0)
+            + ' with a fresh IPv6 endpoint) · 0x9F keepalives: '
             + fmt(nat.keepalivesAccepted || 0) + ' accepted, ' + fmt(nat.keepalivesIgnored || 0) + ' ignored · proofs: '
-            + fmt(proofs.proof || 0) + ' accepted (' + fmt(proofs.proof_other_ip || 0) + ' from another IP), '
-            + fmt(proofs.proof_bad || 0) + ' bad, ' + fmt(proofs.proof_replay || 0) + ' replayed · 0xA6 callbacks: '
+            + fmt(proofs.proof || 0) + ' accepted (' + fmt(proofs.proof_other_ip || 0) + ' from another IP, '
+            + fmt(proofs.proof_v6 || 0) + ' over IPv6), ' + fmt(proofs.proof_bad || 0) + ' bad, ' + fmt(proofs.proof_replay || 0) + ' replayed, '
+            + fmt(proofs.v6_no_proof || 0) + ' IPv6 without a proof · 0xA6 callbacks: '
             + fmt((cb.forwarded_tcp || 0) + (cb.forwarded_udp || 0)) + ' forwarded of ' + fmt(sum(cb)) + ' · hole punch: '
             + fmt(hp.requests || 0) + ' requests, ' + fmt(hp.info || 0) + ' 0x61 pairs, ' + fmt(hp.bridge || 0) + ' bridged · cross-server: '
-            + fmt((xs.woken || 0) + (xs.woken_without_answer || 0)) + ' woken of ' + fmt(sum(xs) - (xs.answers || 0))}
+            + fmt(cb.foreign_woken || 0) + ' woken of ' + fmt((cb.foreign_woken || 0) + (cb.foreign_refused || 0))}
         />
         <Tile
           label="OFFERFILES v1"
