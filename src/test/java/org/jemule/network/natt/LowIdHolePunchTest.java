@@ -854,19 +854,48 @@ class LowIdHolePunchTest {
     }
 
     @Test
-    void noWakeWithoutTheRequestersUdpPort() throws Exception {
+    void aRequesterWithoutAUdpPortStillWakesTheTarget() throws Exception {
+        byte[] wake = {5, 6, 7, 8, 0, 0, 11, 0, 0, 0, 0};
+        // Its own 0x9F arrives during the wait: the 0x61 goes out with that port
         ClientState a = lowId(0xA, 11, "5.6.7.8", EXT, 0);
         ClientState b = lowId(0xB, 13, "9.9.9.9", EXT, 5672);
         punch(a, 13, 0);
+        assertTrue(to(a).isEmpty(), "the requester waits");
+        assertEquals(List.of(NatOpcodes.OP_NAT_CALLBACKREQUESTED), opcodes(to(b)));
+        assertArrayEquals(wake, to(b).getFirst().data(), "port 0: not known yet");
+        advance(200);
+        assertTrue(service.handleKeepalive(hash(0xA), ip("5.6.7.8"), 40001, false));
+        assertTrue(to(a).isEmpty(), "still waiting for the target's");
+        assertTrue(service.handleKeepalive(hash(0xB), ip("9.9.9.9"), 40002, false));
+        assertEquals(40002, le(infoTo(a)).getShort(6) & 0xFFFF);
+        assertEquals(40001, le(infoTo(b)).getShort(6) & 0xFFFF);
+
+        // Without one, 0x62 reason 3 after the wait
+        setup();
+        sent.clear();
+        timers.clear();
+        a = lowId(0xA, 11, "5.6.7.8", EXT, 0);
+        b = lowId(0xB, 13, "9.9.9.9", EXT, 5672);
+        punch(a, 13, 0);
+        advance(2_999);
+        assertTrue(to(a).isEmpty());
+        advance(1);
         assertEquals(FAIL_BAD_REQUEST, failReason(a, 13));
-        assertTrue(to(b).isEmpty(), "no 0x37 with port 0");
-        // The pair can meet over IPv6: answered at once
+        assertEquals(1, to(b).size(), "the wake only");
+
+        // With two IPv6 endpoints the pair is woken as well, then needs no port
+        setup();
+        sent.clear();
+        timers.clear();
+        a = lowId(0xA, 11, "5.6.7.8", EXT, 0);
+        b = lowId(0xB, 13, "9.9.9.9", EXT, 5672);
         service.onKeepalive6(11, ip(A6), 50001);
         service.onKeepalive6(13, ip(B6), 50002);
-        sent.clear();
         punch(a, 13, 0);
-        assertEquals(List.of(NatOpcodes.OP_LOWID_HOLEPUNCH_INFO), opcodes(to(b)));
+        assertArrayEquals(wake, to(b).getFirst().data());
+        advance(3_000);
         assertEquals(54, infoTo(a).length);
+        assertEquals(54, infoTo(b).length);
     }
 
     @Test

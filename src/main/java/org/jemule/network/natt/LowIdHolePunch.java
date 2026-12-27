@@ -247,14 +247,15 @@ final class LowIdHolePunch {
     /**
      * Extension: wakes the target with Lugdunum's 0x37 carrying the requester's endpoint, and waits for its 0x9F.
      *
-     * @return the outcome, or null to answer at once as for any pair (one of the two without an IPv4 address, or a
-     * requester without a UDP port: the 0x37 would carry zeros; crypt options that rule out the 0x37, which rule out
-     * nothing in 0x61; too many coordinations pending)
+     * @return the outcome, or null to answer at once as for any pair (one of the two without an IPv4 address, which
+     * is all the 0x37 carries; crypt options that rule out the 0x37, which rule out nothing in 0x61; too many
+     * coordinations pending). A requester whose UDP port is not known yet wakes the target all the same, with port 0,
+     * as on ed2k-server: its own 0x9F may arrive during the wait.
      */
     private Outcome wake(Session requester, Sides sides) {
         // As ed2k-server and eNode-go: a pair that can meet over IPv6 only is not woken, it gets its 0x61 at once
         Endpoint from = sides.requester();
-        if (from.ip() == 0 || from.port() == 0 || sides.targetEndpoint().ip() == 0) return null;
+        if (from.ip() == 0 || sides.targetEndpoint().ip() == 0) return null;
         long key = key(requester.lowId, sides.targetId());
         if (pending.containsKey(key)) return Outcome.ALREADY_WAITING;
         ClientState r = requester.client;
