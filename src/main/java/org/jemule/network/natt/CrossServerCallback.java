@@ -269,9 +269,10 @@ public final class CrossServerCallback {
             if (!rate.take(now)) return Outcome.RATE_LIMITED;
             if (!nameTarget(from, targetId, now)) return Outcome.TOO_MANY_TARGETS;
 
-            // A logged-in LowID of this server that opted in (0x1000): only those have a session
+            // A logged-in LowID of this server that opted in to the callback (0x1000). A client with the hole punch
+            // alone has a session too, but never asked for a 0x37: refused, as on the same-server path
             target = targetId >= 1 && targetId <= 0x00FFFFFFL ? service.session(targetId) : null;
-            if (target == null) return Outcome.UNKNOWN_TARGET;
+            if (target == null || !target.lugdunum) return Outcome.UNKNOWN_TARGET;
             int targetCrypt = target.client.cryptOptions();
             // A target with the extension gets its requester's dial, obfuscated with the hash of the answer; a
             // Lugdunum-only one dials the requester itself, without the requester's hash (ed2k-server README,

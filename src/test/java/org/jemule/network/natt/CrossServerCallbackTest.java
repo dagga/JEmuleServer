@@ -339,6 +339,21 @@ class CrossServerCallbackTest {
     }
 
     @Test
+    void aTargetWithTheHolePunchAloneIsNotWoken() throws Exception {
+        // It announced a UDP port but not 0x1000: a session for the hole punch, no opt-in to the callback (#162)
+        ClientState client = new ClientState(InetAddress.getByName("198.51.100.42"), 4662, 13, now.get(),
+                new AtomicLong(now.get()));
+        client.setUserHash(hash(0x55));
+        service.register(client, false);
+        assertEquals(Outcome.UNKNOWN_TARGET, askOutcome(requesterIp, 4672, 13, 0));
+        assertEquals(NatCallbackService.Outcome.FOREIGN_REFUSED, ask(requesterIp, 4673, 13, 0));
+        advance(10_000);
+        assertTrue(tcp.isEmpty());
+        assertTrue(udp.isEmpty());
+        assertEquals(0, service.crossServer().inFlight());
+    }
+
+    @Test
     void aTargetThatLeftWhileWaitedForIsNotAnswered() throws Exception {
         sendKeepalive(targetIp, 40000);
         assertEquals(Outcome.WOKEN, askOutcome(requesterIp, 4672, TARGET_ID, 0));
