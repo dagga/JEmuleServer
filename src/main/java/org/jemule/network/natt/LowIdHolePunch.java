@@ -101,6 +101,8 @@ final class LowIdHolePunch {
     static final int INFO_LENGTH = 30;
     /** 0x61 with the recipient's own UDP endpoint. */
     static final int INFO_OWN_LENGTH = 36;
+    /** 0x61 with the recipient's own UDP endpoint (zeros if unknown) and the peer's IPv6 UDP endpoint. */
+    static final int INFO_IPV6_LENGTH = 54;
 
     /** What became of a 0x60. */
     enum Outcome {
@@ -397,18 +399,34 @@ final class LowIdHolePunch {
      * the crypt options from 30 and its own endpoint from 36.
      */
     static byte[] info(Endpoint endpoint, ClientState peer, int role, long peerId, UdpEndpoint own) {
+        return info(endpoint, peer.listenPort(), peer.userHash(), role, peerId, peer.cryptOptions(), own, null);
+    }
+
+    /**
+     * {@link #info(Endpoint, ClientState, int, long, UdpEndpoint)} for a peer given by its fields, with its IPv6 UDP
+     * endpoint {@code peer6} when it is not null: {@code <peer IPv6 16><peer IPv6 UDP port 2>} is then appended at offset
+     * 36, 54 bytes in all, and the reader's own endpoint is always written, as zeros when unknown, so that offset 36 never
+     * moves (ed2k-server#69, JEmuleServer#157).
+     */
+    static byte[] info(Endpoint endpoint, int tcpPort, byte[] userHash, int role, long peerId, int crypt, UdpEndpoint own,
+                       UdpEndpoint peer6) {
         long ownIp = own == null ? 0 : ClientState.ipToLong(own.address());
-        ByteBuffer b = ByteBuffer.allocate(ownIp != 0 ? INFO_OWN_LENGTH : INFO_LENGTH).order(ByteOrder.LITTLE_ENDIAN);
+        int length = peer6 != null ? INFO_IPV6_LENGTH : ownIp != 0 ? INFO_OWN_LENGTH : INFO_LENGTH;
+        ByteBuffer b = ByteBuffer.allocate(length).order(ByteOrder.LITTLE_ENDIAN);
         b.putInt((int) endpoint.ip());
-        b.putShort((short) peer.listenPort());
+        b.putShort((short) tcpPort);
         b.putShort((short) endpoint.port());
-        b.put(peer.userHash());
+        b.put(userHash, 0, 16);
         b.put((byte) role);
         b.putInt((int) peerId);
-        b.put((byte) peer.cryptOptions());
-        if (ownIp != 0) {
+        b.put((byte) crypt);
+        if (length > INFO_LENGTH) {
             b.putInt((int) ownIp);
-            b.putShort((short) own.port());
+            b.putShort((short) (ownIp != 0 ? own.port() : 0));
+        }
+        if (peer6 != null) {
+            b.put(peer6.address().getAddress());
+            b.putShort((short) peer6.port());
         }
         return b.array();
     }

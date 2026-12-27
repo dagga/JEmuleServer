@@ -154,6 +154,11 @@ public final class NatCallbackService {
         volatile int udpPort;
         /** Last accepted 0x9F. */
         volatile Seen keepalive;
+        /**
+         * Last accepted proof 0x9F over IPv6, apart from {@link #keepalive}: it never changes the IPv4 endpoint nor
+         * {@link #udpPort}.
+         */
+        volatile Seen keepalive6;
         /** Last 0xA6 sent by this client from its login address. */
         volatile Seen request;
         /** Whether an obfuscated 0x9F was believed: from then on a plain user hash alone is not. */
@@ -466,6 +471,24 @@ public final class NatCallbackService {
         Seen seen = session.keepalive;
         if (seen == null || clock.getAsLong() - seen.at() > KEEPALIVE_TTL_MS) return null;
         return seen.endpoint();
+    }
+
+    /** The IPv6 UDP endpoint of {@code session}'s last proof 0x9F over IPv6, if younger than {@link #KEEPALIVE_TTL_MS}; else null. */
+    UdpEndpoint freshKeepalive6(Session session) {
+        Seen seen = session.keepalive6;
+        if (seen == null || clock.getAsLong() - seen.at() > KEEPALIVE_TTL_MS) return null;
+        return seen.endpoint();
+    }
+
+    /**
+     * Records an accepted proof 0x9F of {@code lowId} from the IPv6 endpoint {@code ip:port}, without any check. It fills
+     * the IPv6 slot only: the IPv4 endpoint, the announced UDP port and the requests waiting for an IPv4 0x9F are left
+     * as they are (ed2k-server#69).
+     */
+    void onKeepalive6(long lowId, InetAddress ip, int port) {
+        Session session = sessions.get(lowId);
+        if (session == null || !(ip instanceof java.net.Inet6Address) || port < 1 || port > 0xFFFF) return;
+        session.keepalive6 = new Seen(new UdpEndpoint(ip, port), clock.getAsLong(), null);
     }
 
     /**

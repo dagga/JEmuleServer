@@ -71,6 +71,17 @@ public record Tag(byte type, String name, Object value) {
     public static final String NAME_UDP_OBFUSCATION_PORT = NAME_UDPPORTOBFUSCATION;
     /** ST_NATT_PROOF (u32 = 1): the server takes a 0x9F proven with the session token (aMule master a6d6290be0, docs/NAT_T_Protocol.md). */
     public static final String NAME_NATT_PROOF = "\u00A9";
+    /**
+     * ST_NATT_IPV6 (u8 bit mask {@code NATT_IPV6_*}): the IPv6 extension of the LowID hole punch (ed2k-server#69 and #70,
+     * JEmuleServer#157 and #158). In OP_SERVERIDENT next to ST_NATT_TOKEN, and in the new-format OP_SERVER_DESC_RES.
+     */
+    public static final String NAME_NATT_IPV6 = "\u00A7";
+    /** ST_NATT_IPV6: the proof 0x9F is taken over IPv6, and 0x61 may carry the peer's IPv6 endpoint (54 bytes). */
+    public static final int NATT_IPV6_KEEPALIVE = 0x01;
+    /** ST_NATT_IPV6: obfuscated UDP is taken over IPv6 (TCP + 12 and TCP + 14), keyed with the sender's /64. */
+    public static final int NATT_IPV6_OBFUSCATED = 0x02;
+    /** ST_NATT_IPV6: the cross-server NAT callback is taken over IPv6. */
+    public static final int NATT_IPV6_FOREIGN = 0x04;
     /** ST_NATT_TOKEN (hash, 16 bytes): the session's NAT callback token, new at every login, never sent over UDP. */
     public static final String NAME_NATT_TOKEN = "\u00AC";
     /** ST_IPV6_STATUS: uint8, the server's verdict on the client's IPv6 address (aMule master a6d6290be0, docs/IPv6_Server_Sources.md). */
