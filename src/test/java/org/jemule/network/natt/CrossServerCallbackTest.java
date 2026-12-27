@@ -222,10 +222,9 @@ class CrossServerCallbackTest {
     }
 
     @Test
-    void aPlainOrIpv6OrFilteredRequestIsDropped() throws Exception {
+    void aPlainOrFilteredRequestIsDropped() {
         assertEquals(NatCallbackService.Outcome.NOT_OBFUSCATED,
                 service.handleCallbackRequest(request(TARGET_ID, 0), requesterIp, 4672, false, obfuscationPort));
-        assertEquals(Outcome.NOT_IPV4, askOutcome(InetAddress.getByName("2001:db8::1"), 4672, TARGET_ID, 0));
         blocked.add(requesterIp);
         assertEquals(Outcome.BLOCKED, askOutcome(requesterIp, 4672, TARGET_ID, 0));
         assertEquals(NatCallbackService.Outcome.FOREIGN_REFUSED, ask(requesterIp, 4672, TARGET_ID, 0));
@@ -496,6 +495,312 @@ class CrossServerCallbackTest {
         assertEquals(NatCallbackService.Outcome.FOREIGN_WOKEN,
                 service.handleCallbackRequest(longer, requesterIp, 4673, true, obfuscationPort));
         assertArrayEquals(REQUESTER_HASH, Arrays.copyOfRange(tcp.getLast().packet().data(), 11, 27));
+    }
+
+    // ---- over IPv6 (#158)
+
+    static final String REQUESTER6 = "2001:db8:beef::99";
+    static final String TARGET6 = "2001:db8:cafe::42";
+
+    static InetAddress ip(String address) {
+        try {
+            return InetAddress.getByName(address);
+        } catch (java.net.UnknownHostException e) {
+            throw new IllegalArgumentException(e);
+        }
+    }
+
+    /** The whole path from the datagram's payload, then what CrossServerCallback made of it. */
+    NatCallbackService.Outcome ask6(String from, int port, long targetId, int crypt) {
+        return service.handleCallbackRequest(requestWithHash(targetId, crypt, REQUESTER_HASH), ip(from), port, true,
+                obfuscationPort);
+    }
+
+    Outcome outcome6(String from, int port, long targetId, int crypt) {
+        return service.crossServer().onRequest(targetId, crypt, REQUESTER_HASH, ip(from), port, obfuscationPort);
+    }
+
+    void assertNothingSent() {
+        advance(10_000);
+        assertTrue(tcp.isEmpty());
+        assertTrue(udp.isEmpty());
+        assertEquals(0, service.crossServer().inFlight());
+    }
+
+    /** The 54-byte 0x61, field by field as ed2k-server's handle_foreign_v6 builds it. */
+    static byte[] wake6(int crypt, String own, int ownPort, String requester, int port) {
+        ByteBuffer b = ByteBuffer.allocate(54).order(ByteOrder.LITTLE_ENDIAN);
+        b.put(new byte[8]).put(REQUESTER_HASH).put((byte) 1).putInt(0xFFFFFFFF).put((byte) crypt);
+        b.put(own == null ? new byte[4] : ip(own).getAddress()).putShort((short) ownPort);
+        return b.put(ip(requester).getAddress()).putShort((short) port).array();
+    }
+
+    static byte[] answer6(long targetId, int crypt, byte[] hash, String target, int port) {
+        ByteBuffer b = ByteBuffer.allocate(2 + 45).order(ByteOrder.LITTLE_ENDIAN);
+        b.put((byte) 0xE3).put((byte) 0xA7).put(new byte[6]).putInt((int) targetId).put((byte) crypt).put(hash);
+        return b.put(ip(target).getAddress()).putShort((short) port).array();
+    }
+
+    @Test
+    void overIpv6TheTargetGetsA54ByteInfoAndTheRequesterItsEndpointAtOnce() {
+        service.onKeepalive6(TARGET_ID, ip(TARGET6), 51234);
+        assertEquals(NatCallbackService.Outcome.FOREIGN_WOKEN, ask6(REQUESTER6, 41234, TARGET_ID, 0x03));
+
+        assertEquals(1, tcp.size());
+        assertEquals(TARGET_ID, tcp.getFirst().clientId());
+        Packet wake = tcp.getFirst().packet();
+        assertEquals(Packet.PROTOCOL_ED2K, wake.protocol());
+        assertEquals(NatOpcodes.OP_LOWID_HOLEPUNCH_INFO, wake.opcode());
+        assertArrayEquals(wake6(0x03, null, 0, REQUESTER6, 41234), wake.data(),
+                "without a fresh IPv4 0x9F, bytes 30 to 35 are zeros");
+
+        assertEquals(1, udp.size(), "the endpoint is known: no wait");
+        Udp sent = udp.getFirst();
+        assertSame(obfuscationPort, sent.socket(), "from the port the request came to");
+        assertEquals(new UdpEndpoint(ip(REQUESTER6), 41234), sent.to());
+        byte[] answer = answer6(TARGET_ID, 0x81, TARGET_HASH, TARGET6, 51234);
+        assertArrayEquals(answer, sent.datagram(), "both support the crypt layer, the requester asks for it: 0x80");
+
+        // The copies at +1.2 s and +3 s, and nothing more; the wake is not repeated
+        advance(1_199);
+        assertEquals(1, udp.size());
+        advance(1);
+        assertEquals(2, udp.size());
+        advance(1_799);
+        assertEquals(2, udp.size());
+        advance(1);
+        assertEquals(3, udp.size());
+        advance(10_000);
+        assertEquals(3, udp.size());
+        for (Udp copy : udp) {
+            assertArrayEquals(answer, copy.datagram());
+            assertEquals(sent.to(), copy.to());
+            assertSame(obfuscationPort, copy.socket());
+        }
+        assertEquals(1, tcp.size());
+        assertEquals(0, service.crossServer().inFlight());
+        assertEquals(1L, crossServerStats().get("woken"));
+        assertEquals(1L, crossServerStats().get("answers"));
+        assertEquals(1L, crossServerStats().get("wakes_ipv6"));
+        assertEquals(1L, crossServerStats().get("answers_ipv6"));
+    }
+
+    @Test
+    void overIpv6TheWakeTellsTheTargetItsFreshIpv4Endpoint() {
+        service.onKeepalive(TARGET_ID, ip("203.0.113.7"), 45678);
+        service.onKeepalive6(TARGET_ID, ip(TARGET6), 51234);
+        assertEquals(Outcome.WOKEN, outcome6(REQUESTER6, 41234, TARGET_ID, 0x01));
+        assertArrayEquals(wake6(0x01, "203.0.113.7", 45678, REQUESTER6, 41234), tcp.getFirst().packet().data());
+
+        // Its IPv4 0x9F has expired, its IPv6 one is newer
+        now.addAndGet(NatCallbackService.KEEPALIVE_TTL_MS + 1);
+        service.onKeepalive6(TARGET_ID, ip(TARGET6), 51234);
+        assertEquals(Outcome.WOKEN, outcome6(REQUESTER6, 41235, TARGET_ID, 0x01));
+        assertArrayEquals(wake6(0x01, null, 0, REQUESTER6, 41235), tcp.getLast().packet().data());
+    }
+
+    @Test
+    void overIpv6TheTargetNeedsNoLoginBitAndIsAlwaysWokenByTcp() throws Exception {
+        // Registered for the hole punch only, by its CT_EMULE_UDPPORTS
+        ClientState plain = new ClientState(ip("198.51.100.80"), 4662, 40, now.get(), new AtomicLong(now.get()));
+        plain.setUserHash(hash(0x40));
+        service.register(plain, false);
+        service.onKeepalive6(40, ip("2001:db8:cafe::40"), 50040);
+        assertEquals(Outcome.WOKEN, outcome6(REQUESTER6, 41234, 40, 0));
+        assertEquals(NatOpcodes.OP_LOWID_HOLEPUNCH_INFO, wakes(40).getFirst().opcode());
+        assertArrayEquals(answer6(40, 0, hash(0x40), "2001:db8:cafe::40", 50040), udp.getFirst().datagram());
+
+        // A target that sent its own 0xA6 a moment ago would be woken by UDP over IPv4
+        login(ip("198.51.100.81"), 41, hash(0x41), EXTENSION);
+        service.onKeepalive6(41, ip("2001:db8:cafe::41"), 50041);
+        byte[] own = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putInt(99).putInt(41).array();
+        service.handleCallbackRequest(own, ip("198.51.100.81"), 52000, true, obfuscationPort);
+        udp.clear();
+        assertEquals(Outcome.WOKEN, outcome6(REQUESTER6, 41234, 41, 0));
+        assertEquals(1, wakes(41).size());
+        assertEquals(1, udp.size(), "the answer only");
+        assertEquals(new UdpEndpoint(ip(REQUESTER6), 41234), udp.getFirst().to());
+    }
+
+    @Test
+    void overIpv6TheHashIsRequired() {
+        service.onKeepalive6(TARGET_ID, ip(TARGET6), 51234);
+        byte[] full = requestWithHash(TARGET_ID, 0x01, REQUESTER_HASH);
+        for (byte[] request : List.of(request(TARGET_ID, -1), request(TARGET_ID, 0x01), Arrays.copyOf(full, 24),
+                requestWithHash(TARGET_ID, 0x01, new byte[16]))) {
+            assertEquals(NatCallbackService.Outcome.FOREIGN_REFUSED,
+                    service.handleCallbackRequest(request, ip(REQUESTER6), 41234, true, obfuscationPort));
+        }
+        assertEquals(4, service.crossServer().count(Outcome.NO_HASH));
+        assertEquals(0, service.crossServer().trackedSources(), "refused before any limit");
+        assertNothingSent();
+    }
+
+    @Test
+    void overIpv6APlainOrFilteredRequestIsDropped() {
+        service.onKeepalive6(TARGET_ID, ip(TARGET6), 51234);
+        assertEquals(NatCallbackService.Outcome.NOT_OBFUSCATED, service.handleCallbackRequest(
+                requestWithHash(TARGET_ID, 0x01, REQUESTER_HASH), ip(REQUESTER6), 41234, false, obfuscationPort));
+        assertEquals(NatCallbackService.Outcome.SHORT, ask6(REQUESTER6, 0, TARGET_ID, 0x01));
+        crossServer.set(false);
+        assertEquals(NatCallbackService.Outcome.FOREIGN_UNSUPPORTED, ask6(REQUESTER6, 41234, TARGET_ID, 0x01));
+        crossServer.set(true);
+        blocked.add(ip(REQUESTER6));
+        assertEquals(Outcome.BLOCKED, outcome6(REQUESTER6, 41234, TARGET_ID, 0x01));
+        assertEquals(0, service.crossServer().trackedSources());
+        assertNothingSent();
+    }
+
+    @Test
+    void overIpv6AnUnknownTargetOrOneWithoutAFreshIpv6KeepaliveIsRefused() {
+        assertEquals(Outcome.UNKNOWN_TARGET, outcome6(REQUESTER6, 41234, 12345, 0x01));
+        assertEquals(Outcome.UNKNOWN_TARGET, outcome6(REQUESTER6, 41234, 0, 0x01));
+        assertEquals(Outcome.UNKNOWN_TARGET, outcome6(REQUESTER6, 41234, 0x29643326L, 0x01));
+
+        service.onKeepalive(TARGET_ID, targetIp, 40000); // over IPv4 only
+        assertEquals(Outcome.NO_IPV6_ENDPOINT, outcome6(REQUESTER6, 41234, TARGET_ID, 0x01));
+        service.onKeepalive6(TARGET_ID, ip(TARGET6), 51234);
+        now.addAndGet(NatCallbackService.KEEPALIVE_TTL_MS + 1);
+        assertEquals(Outcome.NO_IPV6_ENDPOINT, outcome6(REQUESTER6, 41234, TARGET_ID, 0x01));
+        assertNothingSent();
+    }
+
+    @Test
+    void overIpv6TheCryptRulesAreThoseOfAnAnsweredRequest() {
+        int all = 0x07;
+        login(ip("198.51.100.82"), 42, hash(0x42), EXTENSION); // no crypt layer
+        login(ip("198.51.100.83"), 43, hash(0x43), EXTENSION | REQUIRE);
+        service.onKeepalive6(42, ip("2001:db8:cafe::42"), 50042);
+        service.onKeepalive6(43, ip("2001:db8:cafe::43"), 50043);
+        assertEquals(Outcome.CRYPT_MISMATCH, outcome6(REQUESTER6, 41234, 42, all));
+        assertEquals(Outcome.CRYPT_MISMATCH, outcome6(REQUESTER6, 41234, 43, 0));
+        assertNothingSent();
+
+        // A required layer only needs the other side's support; the wake has the requester's bits, the answer the
+        // target's with 0x80
+        assertEquals(NatCallbackService.Outcome.FOREIGN_WOKEN, ask6(REQUESTER6, 41234, 43, 0x01));
+        assertEquals(0x01, wakes(43).getFirst().data()[29]);
+        assertEquals(0x87, udp.getLast().datagram()[12] & 0xFF);
+        assertEquals(NatCallbackService.Outcome.FOREIGN_WOKEN, ask6(REQUESTER6, 41235, 43, 0xF8 | all));
+        assertEquals(all, wakes(43).getLast().data()[29], "the three crypt bits only");
+        assertEquals(NatCallbackService.Outcome.FOREIGN_WOKEN, ask6(REQUESTER6, 41234, 42, 0x03));
+        assertEquals(0, udp.getLast().datagram()[12], "a target without the layer");
+    }
+
+    @Test
+    void overIpv6ARepeatedRequestWakesOnce() {
+        service.onKeepalive6(TARGET_ID, ip(TARGET6), 51234);
+        assertEquals(Outcome.WOKEN, outcome6(REQUESTER6, 41234, TARGET_ID, 0));
+        assertEquals(Outcome.IN_FLIGHT, outcome6(REQUESTER6, 41234, TARGET_ID, 0));
+        assertEquals(1, tcp.size());
+        assertEquals(1, udp.size());
+        assertEquals(Outcome.WOKEN, outcome6(REQUESTER6, 41235, TARGET_ID, 0), "another endpoint, another request");
+        advance(1_200);
+        assertEquals(Outcome.IN_FLIGHT, outcome6(REQUESTER6, 41234, TARGET_ID, 0), "still being answered");
+        advance(1_800);
+        assertEquals(Outcome.WOKEN, outcome6(REQUESTER6, 41234, TARGET_ID, 0), "the first is over");
+    }
+
+    @Test
+    void overIpv6TheRateIsPerSlash64() {
+        for (int i = 0; i < 10; i++) {
+            assertEquals(Outcome.UNKNOWN_TARGET, outcome6("2001:db8:1111:1::" + (1 + i), 41234, 1000 + i, 0));
+        }
+        assertEquals(Outcome.RATE_LIMITED, outcome6("2001:db8:1111:1:ffff::1", 41234, 2000, 0));
+        assertEquals(Outcome.UNKNOWN_TARGET, outcome6("2001:db8:1111:2::1", 41234, 2000, 0), "another /64");
+        now.addAndGet(1_000);
+        assertEquals(Outcome.UNKNOWN_TARGET, outcome6("2001:db8:1111:1::1", 41234, 2001, 0));
+        assertEquals(Outcome.RATE_LIMITED, outcome6("2001:db8:1111:1::1", 41234, 2002, 0));
+    }
+
+    @Test
+    void overIpv6ASlash48NamesAtMostSixtyTargetsInTenMinutes() {
+        service.onKeepalive6(TARGET_ID, ip(TARGET6), 51234);
+        for (int i = 0; i < 60; i++) {
+            assertEquals(Outcome.UNKNOWN_TARGET,
+                    outcome6("2001:db8:2222:" + Integer.toHexString(i) + "::1", 41234, 5000 + i, 0));
+        }
+        assertEquals(Outcome.TOO_MANY_TARGETS, outcome6("2001:db8:2222:99::1", 41234, TARGET_ID, 0));
+        assertEquals(Outcome.UNKNOWN_TARGET, outcome6("2001:db8:2222:99::1", 41234, 5000, 0), "already named");
+        assertTrue(tcp.isEmpty());
+        assertTrue(udp.isEmpty());
+        assertEquals(Outcome.WOKEN, outcome6("2001:db8:2223:99::1", 41234, TARGET_ID, 0), "another /48");
+
+        advance(CrossServerCallback.TARGET_WINDOW_MS);
+        assertEquals(0, service.crossServer().trackedSources(), "nothing left to remember");
+        service.onKeepalive6(TARGET_ID, ip(TARGET6), 51234);
+        assertEquals(Outcome.WOKEN, outcome6("2001:db8:2222:99::1", 41234, TARGET_ID, 0));
+    }
+
+    @Test
+    void theWakesOfATargetAreSharedByBothFamilies() {
+        service.onKeepalive6(TARGET_ID, ip(TARGET6), 51234);
+        for (int i = 0; i < 3; i++) {
+            assertEquals(Outcome.WOKEN, askOutcome(ip("192.0.2." + (20 + i)), 4672, TARGET_ID, 0));
+            assertEquals(Outcome.WOKEN, outcome6("2001:db8:444" + i + "::1", 41234, TARGET_ID, 0));
+        }
+        int answers = udp.size();
+        assertEquals(Outcome.TARGET_RATE_LIMITED, outcome6("2001:db8:4449::1", 41234, TARGET_ID, 0));
+        assertEquals(Outcome.TARGET_RATE_LIMITED, askOutcome(ip("192.0.2.30"), 4672, TARGET_ID, 0));
+        assertEquals(6, tcp.size());
+        assertEquals(answers, udp.size());
+        now.addAndGet(CrossServerCallback.WAKE_WINDOW_MS);
+        assertEquals(Outcome.WOKEN, outcome6("2001:db8:4449::1", 41234, TARGET_ID, 0));
+    }
+
+    @Test
+    void theWakesOfTheServerAreSharedByBothFamilies() {
+        for (int i = 0; i < CrossServerCallback.GLOBAL_BURST; i++) {
+            long id = 100 + i;
+            login(ip("198.51.101." + i), id, hash(i), EXTENSION);
+            assertEquals(Outcome.WOKEN, askOutcome(ip("192.0.3." + i), 4672, id, 0));
+        }
+        service.onKeepalive6(TARGET_ID, ip(TARGET6), 51234);
+        assertEquals(Outcome.BUSY, outcome6(REQUESTER6, 41234, TARGET_ID, 0));
+        assertTrue(wakes(TARGET_ID).isEmpty());
+        assertTrue(udp.isEmpty());
+        now.addAndGet(CrossServerCallback.GLOBAL_REFILL_MS);
+        assertEquals(Outcome.WOKEN, outcome6(REQUESTER6, 41234, TARGET_ID, 0));
+    }
+
+    @Test
+    void manyIpv6SourcesDoNotCrowdOutTheIpv4Ones() {
+        for (int i = 0; i < CrossServerCallback.MAX_TRACKED; i++) {
+            assertEquals(Outcome.UNKNOWN_TARGET,
+                    outcome6("2001:db9:" + Integer.toHexString(i) + "::1", 41234, 12345, 0));
+        }
+        assertEquals(Outcome.RATE_LIMITED, outcome6(REQUESTER6, 41234, 12345, 0), "bounded");
+        assertEquals(2 * CrossServerCallback.MAX_TRACKED, service.crossServer().trackedSources());
+        assertEquals(Outcome.WOKEN, askOutcome(requesterIp, 4672, TARGET_ID, 0));
+    }
+
+    @Test
+    void anIpv6RequestLeavesTheIpv4OnesWaiting() {
+        service.onKeepalive6(TARGET_ID, ip(TARGET6), 51234);
+        assertEquals(Outcome.WOKEN, outcome6(REQUESTER6, 41234, TARGET_ID, 0));
+        for (int i = 0; i < 4; i++) {
+            assertEquals(Outcome.WOKEN, askOutcome(ip("192.0.2." + (40 + i)), 4672, TARGET_ID, 0));
+        }
+        assertEquals(5, service.crossServer().inFlight(), "the IPv6 one is not among the four that may wait");
+        assertEquals(1, udp.size());
+
+        // An IPv6 0x9F answers no IPv4 requester; the IPv4 one answers those four, with the bytes of before
+        service.onKeepalive6(TARGET_ID, ip(TARGET6), 51235);
+        assertEquals(1, udp.size());
+        service.onKeepalive(TARGET_ID, targetIp, 40000);
+        assertEquals(5, udp.size());
+        for (Udp answer : udp.subList(1, 5)) {
+            assertEquals(2 + 27, answer.datagram().length);
+            assertEquals(4, answer.to().address().getAddress().length);
+        }
+        advance(1_200);
+        assertEquals(10, udp.size(), "one copy each");
+        advance(1_800);
+        assertEquals(15, udp.size());
+        assertEquals(0, service.crossServer().inFlight());
+        assertEquals(5L, crossServerStats().get("answers"));
+        assertEquals(1L, crossServerStats().get("answers_ipv6"));
+        assertEquals(1L, crossServerStats().get("wakes_ipv6"));
     }
 
     @SuppressWarnings("unchecked")
