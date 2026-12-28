@@ -2,7 +2,7 @@
 
 Study and implementation notes for the cross-server form of Lugdunum's NAT callback: a client logged in to
 **another** server asks this server to wake one of its LowIDs. Part of #112, on top of the NAT callback on one
-server (#115).
+server (#115). The form below runs over IPv4; the one over IPv6 (#158) has its own section, "Over IPv6".
 
 Sources, read for this study:
 
@@ -53,27 +53,54 @@ Lugdunum; its requester gets nothing.
 
 **Three different `0x100000`.** The same value is `SRVCAP_HOLEPUNCH_EXTENSION` in the client's `CT_SERVER_FLAGS`,
 `SRV_TCPFLG_HOLEPUNCH_EXTENSION` in `OP_IDCHANGE`'s TCP flags, and `SRV_UDPFLG_FOREIGN_NAT_CALLBACK` in the server's
-UDP flags (aMule master, "Wire values"). JEmuleServer sets only the UDP flag: it does not implement ed2k-server's
-`0x60`/`0x61`/`0x62` hole punch, so it never announces the TCP flags `0x20000` or `0x100000`.
+UDP flags (aMule master, "Wire values"). `natCallbackCrossServer` sets only the UDP flag; the TCP flags `0x20000` and
+`0x100000` come with `natHolePunch`, ed2k-server's `0x60`/`0x61`/`0x62` hole punch.
+
+### Over IPv6
+
+The case it helps (#158, [andrey23127/ed2k-server#70](https://github.com/andrey23127/ed2k-server/issues/70)): two
+LowIDs on different servers, one behind a carrier NAT that gives each destination another port. The IPv4 punch misses;
+over native IPv6 only the firewalls have to open, but only the target's server can tell each side the other's IPv6
+endpoint. ed2k-server and eNode-go run the same form, and aMule master sends the request.
+
+| Step | Wire |
+|---|---|
+| Announce | `OP_SERVER_DESC_RES` (`0xA3`) in its new format (challenge with `0xF0FF` in the low 16 bits) adds `ST_IPV6` (`0xAE`, hash, the server's `publicIpv6`) and `ST_NATT_IPV6` (`0xA7`, uint8) with the bit `0x04`, so `0x07`. `ST_NATT_IPV6` of `OP_SERVERIDENT` has the bit too. Without it, neither tag is in `0xA3`; the old format never has them |
+| Key | the status reply or the crypt ping over IPv6 gives the requester the server UDP key of its /64 ([IPv6 hole punch](ipv6.md#4-ipv6-hole-punch)) |
+| Request, requester to this server, UDP over IPv6 | `0xA6` `<target ID 4><0 4><crypt 1><user hash 16>`, the bytes of the IPv4 form, obfuscated with that key, to TCP + 12 or TCP + 14. Here the hash is **required** |
+| Wake, this server to the target | always TCP: the 54-byte `0x61` `OP_LOWID_HOLEPUNCH_INFO` of the hole punch, since `0x37` cannot carry an IPv6 address. The peer's IPv4 address, TCP and UDP ports are zero, the role is 1, the peer ID `0xFFFFFFFF`; the hash, crypt options and IPv6 endpoint are the requester's. Bytes 30 to 35 are the target's own IPv4 endpoint when its IPv4 `0x9F` is fresh, else zeros: a client may read zeros as "no fresh endpoint" and forget the address it knew |
+| Answer, this server to the requester, UDP over IPv6 | `0xA7` `<0 4><0 2><target ID 4><crypt 1><target hash 16><target IPv6 16><target IPv6 UDP port 2>`, 47 bytes with the header, obfuscated, from the port the request came to. Sent at once, since the target's endpoint is already known, then again at +1.2 s and +3 s. `crypt` is as over IPv4 |
+
+- **Requirements**: `natCallbackCrossServer`, and all those of the [IPv6 hole punch](ipv6.md#requirements)
+  (`publicIpv6`, `natCallback`, `natCallbackToken`, `natHolePunch`), with TCP + 12 and TCP + 14 bound over IPv6 as well
+  as TCP + 4, and open in the firewall.
+- **The target** needs no login flag: it is woken only when its proven IPv6 `0x9F` is less than 600 s old, which says
+  that it reads the 54-byte `0x61`.
+- **The crypt rule** is that of an extension target: refused only when one side requires the crypt layer and the other
+  does not support it.
+- **Any other request** gets neither an answer nor a wake, as over IPv4: plain, without the hash, for a target that is
+  unknown or without a fresh IPv6 endpoint, or over a limit. Requests are counted per /64 (a burst of 10, then one a
+  second) and distinct targets per /48 (60 in 10 minutes), because one subscriber may hold many /64s. The 6 wakes a
+  minute per target and the server-wide limits are shared with IPv4.
 
 ### Ambiguities and choices
 
-- **What an aMule target does here.** aMule treats a requester-ID-0 wake as a cross-server wake (`0x9F` burst,
-  punch, wait to be dialled) only when its server's hole-punch extension is active, which needs
+- **What an aMule target does here (without `natHolePunch`).** aMule treats a requester-ID-0 wake as a cross-server
+  wake (`0x9F` burst, punch, wait to be dialled) only when its server's hole-punch extension is active, which needs
   `SRV_TCPFLG_HOLEPUNCH_EXTENSION` in `OP_IDCHANGE`; elsewhere it keeps Lugdunum's meaning and dials the requester
   (`ClientUDPSocket.cpp`, `CServerConnect::IsHolePunchExtensionActive()`). And aMule sends `0x9F` only to a server
-  that sets `SRV_TCPFLG_LOWID_HOLEPUNCH` (`0x20000`, `NatServerHolePunch::ShouldSendKeepalive()`). Since JEmuleServer
-  sets neither, an aMule target here dials the requester, Lugdunum's way, and an aMule `0x9F` only arrives if the
-  server sets `0x20000` one day. The answer path is still implemented to the contract: it works for any client that
-  sends `0x9F` on a wake (eMuleQt, or aMule if the TCP flags change), and with the 3 s fallback it uses the last
-  `0x9F` the target sent. This should be checked live with aMule master, as offered in #112.
+  that sets `SRV_TCPFLG_LOWID_HOLEPUNCH` (`0x20000`, `NatServerHolePunch::ShouldSendKeepalive()`). JEmuleServer sets
+  both only with `natHolePunch`, so set it together with `natCallbackCrossServer`: without it, an aMule target here
+  dials the requester, Lugdunum's way, and sends no `0x9F`. The answer path then still works for any client that sends
+  `0x9F` on a wake, and with the 3 s fallback it uses the last `0x9F` the target sent.
 - **Lugdunum's callback must be active on the target.** aMule acts on `0x37` only when its server answered its
   `0x1000` opt-in with the 24-byte `OP_IDCHANGE` and the `0x1000` TCP flag (`IsLugdunumNatCallbackActive()`), which
   `natCallback` gives (#115).
 - **Wake by UDP `0xA7`.** ed2k-server and eNode-go wake the target by UDP `0xA7` instead of `0x37` when it sent its
   own `0xA6` less than 20 s before (it then has a mapping towards the server), and aMule reads a requester-ID-0
   `0xA7` as a wake then. JEmuleServer does the same, with the endpoint and socket the same-server callback keeps for
-  that target's last `0xA6`; the body is the 11-byte wake, which aMule reads from 10 bytes on.
+  that target's last `0xA6`; the body is that of the `0x37`, 11 bytes, or 27 with the requester's hash (aMule reads it
+  from 10 bytes on, and the hash from 27).
 - **A sender with a client logged in here.** eNode-go ignores a foreign `0xA6` from an address that has a TCP
   connection to it. ed2k-server does not, and forwarded such requests on ed2k-rust (two clients behind one NAT on two
   servers). JEmuleServer follows ed2k-server: the requester ID decides, not the address. A requester ID other than 0
@@ -91,8 +118,9 @@ nothing to kick, so the limits sit on the source address and on the target (ed2k
 1. **Locating a client.** Anyone who knows a LowID could learn that client's public UDP endpoint, or sweep LowIDs
    to collect endpoints. LowIDs are small numbers, and JEmuleServer hands them out in sequence, so guessing is
    cheap. Limits:
-   - only a LowID that opted in (`0x1000` in `CT_SERVER_FLAGS`) is ever woken, and only one that also announced the
-     extension has its endpoint sent; a stock client never opts in;
+   - over IPv4, only a LowID that opted in (`0x1000` in `CT_SERVER_FLAGS`) is ever woken, and only one that also
+     announced the extension has its endpoint sent; over IPv6, only one that proved an IPv6 endpoint with its session
+     token. A stock client does neither;
    - the endpoint sent is the one the target itself reported by `0x9F`, the same it would give a requester of its
      own server;
    - no oracle: an unknown, HighID, gone, stock or Lugdunum-only target, a plain request, a crypt mismatch or a
@@ -101,14 +129,15 @@ nothing to kick, so the limits sit on the source address and on the target (ed2k
      the limit within a minute, while aMule asks at most 30 targets per server in 10 minutes.
 2. **Spoofed sources.** A forged source address would aim the wake, and the answers, at a third party. The request
    must decode with the server UDP key of its source address, which only that address gets in its status reply: a
-   request that decodes proves its address. A plain foreign `0xA6` is dropped. An IPv6 source is dropped too, since
-   neither `0x37` nor `0xA7` can carry its address.
+   request that decodes proves its address. A plain foreign `0xA6` is dropped. Over IPv6 the key is that of the /64: a
+   host can use the address of a neighbour of its own /64, no other.
 3. **Notice spam.** Any host could make the server send a target many `0x37`. At most 6 foreign wakes per target per
    minute, one wake per requester endpoint and target while its answer is in flight, and at most 4 requesters waiting
    for one target (the oldest is dropped).
-4. **Amplification.** One request (about 30 bytes obfuscated) brings at most three `0xA7` of 37 bytes, only to the
-   proven source, and only for an extension target. Per source IP: a burst of 10 requests, then one a second. For
-   the whole server: a burst of 100 wakes, then 20 a second, and at most 1024 requests in flight.
+4. **Amplification.** One request (about 30 bytes obfuscated) brings at most three `0xA7` of 37 bytes (55 over IPv6),
+   only to the proven source, and only for an extension target (over IPv6, one with a fresh IPv6 endpoint). Per source
+   IP: a burst of 10 requests, then one a second. For the whole server: a burst of 100 wakes, then 20 a second, and at
+   most 1024 requests in flight.
 5. **Memory.** The per-address and per-target state is bounded (8192 entries each, pruned every 10 s); a new
    address beyond it is refused until older entries expire, so a flood from many addresses fails closed.
 6. **IP filter.** An address refused by the IP filter is refused here too.
@@ -128,9 +157,11 @@ for idle clients, and the agreed limits bound both the endpoint disclosure and t
 default:
 
 - `natCallbackCrossServer=true` (needs `natCallback=true`, hot): the server takes foreign `0xA6`, wakes the target
-  with `0x37` (or `0xA7` after its own recent `0xA6`), and answers an extension target's requester with `0xA7` on its next `0x9F` or after 3 s, then at
-  +1.2 s and +3 s; it announces `SRV_UDPFLG_FOREIGN_NAT_CALLBACK` only while it does;
-- mitigations: server-key obfuscation required (proves the source), IPv4 only, IP filter, opted-in LowIDs only,
+  with `0x37` (or `0xA7` after its own recent `0xA6`), and answers an extension target's requester with `0xA7` on its
+  next `0x9F` or after 3 s, then at +1.2 s and +3 s; it announces `SRV_UDPFLG_FOREIGN_NAT_CALLBACK` only while it
+  does;
+- over IPv6 as well when the IPv6 hole punch is on (`publicIpv6`, "Over IPv6" above);
+- mitigations: server-key obfuscation required (proves the source), IP filter, opted-in LowIDs only,
   answers only for extension targets and only with the target's own `0x9F` endpoint, crypt rule, the per-IP,
   per-target and server-wide limits above, bounded state, silent refusals;
 - crypt rule (ed2k-server 0.9.87, eNode-go): with an answer, refused only when one side requires the crypt layer and
@@ -144,4 +175,5 @@ Code: `org.jemule.network.natt`. `NatCallbackService` (#115: sessions of the cli
 table, same-server callback) hands a request with requester ID 0 to `CrossServerCallback` from
 `handleForeignRequest`, and each accepted `0x9F` from `onKeepalive`; the maintenance scheduler calls its `tick()`
 every 250 ms for the 3 s waits and the resends. A foreign wake also takes a token from the target's same-server
-notice rate (20, then one a second). Tests: `CrossServerCallbackTest`, `NatCallbackCrossServerTest`.
+notice rate (20, then one a second). Tests: `CrossServerCallbackTest`, `NatCallbackCrossServerTest`, and
+`NattIpv6EndToEndTest` for the IPv6 form against a real server.

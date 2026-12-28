@@ -30,8 +30,8 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
- * The announcement of the IPv6 extension of the LowID hole punch (#157): when ST_IPV6 and ST_NATT_IPV6 are sent and with
- * which bits, and the status answers over IPv6, keyed by /64.
+ * The announcement of the IPv6 extension of the LowID hole punch (#157) and of the cross-server callback over IPv6
+ * (#158): when ST_IPV6 and ST_NATT_IPV6 are sent and with which bits, and the status answers over IPv6, keyed by /64.
  */
 class NattIpv6AnnounceTest {
 
@@ -70,6 +70,61 @@ class NattIpv6AnnounceTest {
         assertEquals(0x01, features(ON, Set.of(PORT + 4, PORT + 12)), "both obfuscated ports, or none");
         assertEquals(0x01, features(ON, Set.of(PORT + 4, PORT + 14)));
         assertEquals(0x03, features(ON, Set.of(PORT + 4, PORT + 12, PORT + 14)));
+    }
+
+    @Test
+    void theCrossServerBitNeedsTheObfuscatedPortsAndItsOption() {
+        NatTraversalConfig foreign = new NatTraversalConfig(true, true, true, true, ADDRESS);
+        assertEquals(0x07, features(foreign, ALL_PORTS));
+        assertEquals(0x01, features(foreign, Set.of(PORT + 4, PORT + 12)));
+        assertEquals(0x01, features(foreign, Set.of(PORT + 4, PORT + 14)));
+        assertEquals(0, features(foreign, Set.of(PORT + 12, PORT + 14)));
+        assertEquals(0, features(new NatTraversalConfig(true, false, true, true, ADDRESS), ALL_PORTS));
+        assertEquals(0, features(new NatTraversalConfig(true, true, false, true, ADDRESS), ALL_PORTS));
+        assertEquals(0, features(new NatTraversalConfig(false, true, true, true, ADDRESS), ALL_PORTS));
+        assertEquals(0, features(new NatTraversalConfig(true, true, true, true, ""), ALL_PORTS));
+    }
+
+    /** OP_SERVER_DESC_REQ from an IPv6 client. */
+    byte[] description(int challenge) throws Exception {
+        byte[] request = ByteBuffer.allocate(6).order(ByteOrder.LITTLE_ENDIAN)
+                .put((byte) 0xE3).put((byte) 0xA2).putInt(challenge).array();
+        byte[] answer = exchange(request, PORT + 4, "2001:db8:7:8::1");
+        assertEquals((byte) 0xA3, answer[1]);
+        return answer;
+    }
+
+    @Test
+    void theNewFormatDescriptionOffersTheCrossServerCallbackOnly() throws Exception {
+        int newFormat = 0x1234F0FF, oldFormat = 0x12345678;
+        // The same UDP flags on both sides: only the address changes
+        server = new Server(editable(new NatTraversalConfig(true, true, true, true)), new ClientFactory());
+        server.ipv6UdpPorts.addAll(ALL_PORTS);
+        byte[] off = description(newFormat), offOld = description(oldFormat);
+
+        assertTrue(server.updateConfig(Map.of("publicIpv6", ADDRESS)).success());
+        assertArrayEquals(withTags(off, 2 + 4, 2, "81ae" + ADDRESS_HEX + "89a707"), description(newFormat));
+        assertArrayEquals(offOld, description(oldFormat), "the old format has no tags");
+
+        server.ipv6UdpPorts.remove(PORT + 14);
+        assertEquals(0x01, server.nattIpv6Features());
+        assertArrayEquals(off, description(newFormat), "bit 0x01 alone: OP_SERVERIDENT only");
+        server.ipv6UdpPorts.add(PORT + 14);
+
+        assertTrue(server.updateConfig(Map.of("natCallbackCrossServer", "false")).success());
+        assertEquals(0x03, server.nattIpv6Features());
+        byte[] withoutForeign = description(newFormat);
+        assertTrue(server.updateConfig(Map.of("publicIpv6", "")).success());
+        assertArrayEquals(description(newFormat), withoutForeign, "natCallbackCrossServer off");
+    }
+
+    @Test
+    void serverIdentCarriesTheCrossServerBit() throws Exception {
+        ServerConfig config = editable(new NatTraversalConfig(true, true, true, true, ADDRESS));
+        server = new Server(config, new ClientFactory());
+        server.ipv6UdpPorts.addAll(ALL_PORTS);
+        List<Tag> tags = identTags(login(context(config), EMULE_DEFAULT_SRVCAPS | ClientState.SRVCAP_NATTRAVERSAL));
+        assertEquals(0x07, NatKeepaliveTokenTest.tag(tags, Tag.NAME_NATT_IPV6).unsignedValue());
     }
 
     /** The configuration of the other NAT tests with its null paths made empty, so that updateConfig can edit it. */

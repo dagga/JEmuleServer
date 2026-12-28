@@ -712,8 +712,9 @@ public final class NatCallbackService {
      * (cross-server NAT callback, ed2k-server 0.9.86; aMule master a6d6290be0, docs/NAT_T_Protocol.md). The requester's
      * user hash after the crypt byte (JEmuleServer#154, ed2k-server#68, eNode-go#4) goes to a target with the
      * extension, which keys its punches with it: without it, a target that requires obfuscation cannot punch at all.
-     * {@code payload} is the whole request, {@code ip:port} its source, already known to be obfuscated. Dropped unless
-     * natCallbackCrossServer is on, then served by {@link CrossServerCallback}.
+     * {@code payload} is the whole request, {@code ip:port} its source, already known to be obfuscated. Over IPv6 the
+     * bytes are the same and the hash is required (JEmuleServer#158). Dropped unless natCallbackCrossServer is on, then
+     * served by {@link CrossServerCallback}.
      */
     Outcome handleForeignRequest(long targetId, byte[] payload, InetAddress ip, int port, DatagramSocket socket) {
         if (!crossServerEnabled.getAsBoolean()) return Outcome.FOREIGN_UNSUPPORTED;
@@ -793,6 +794,8 @@ public final class NatCallbackService {
         }
         foreign.put("answers", crossServer.answers());
         foreign.put("wakes_with_hash", crossServer.wakesWithHash());
+        foreign.put("wakes_ipv6", crossServer.wakesIpv6());
+        foreign.put("answers_ipv6", crossServer.answersIpv6());
         stats.put("crossServer", foreign);
         return stats;
     }

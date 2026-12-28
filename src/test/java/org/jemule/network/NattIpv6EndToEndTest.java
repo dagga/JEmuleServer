@@ -39,9 +39,10 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
- * IPv6 extension of the LowID hole punch (JEmuleServer#157), end to end: a real server, TCP logins over 127.0.0.1 (or
- * ::1) and UDP over ::1. Written against the wire format of the issue and of ed2k-server's README ("IPv6 UDP hole punch
- * (issue #69)"), not against the server's classes: offsets, opcodes and the proof of the 0x9F are spelt out here.
+ * IPv6 extension of the LowID hole punch (JEmuleServer#157) and cross-server NAT callback over IPv6 (#158), end to end:
+ * a real server, TCP logins over 127.0.0.1 (or ::1) and UDP over ::1. Written against the wire format of the issues and
+ * of ed2k-server's README ("IPv6 UDP hole punch (issue #69)", "Cross-server NAT callback over IPv6 (issue #70)"), not
+ * against the server's classes: offsets, opcodes and the proof of the 0x9F are spelt out here.
  * Skipped when the host has no IPv6 loopback or the JVM prefers IPv4.
  */
 @Timeout(value = 90, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
@@ -55,6 +56,9 @@ class NattIpv6EndToEndTest {
     static final int CAPS = 0x0008 | 0x0010 | 0x0100 | 0x0200;
     /** The client UDP port announced in CT_EMULE_UDPPORTS (0xF9), never the source of a datagram here. */
     static final int ANNOUNCED_UDP_PORT = 4672;
+
+    /** Low 16 bits 0xF0FF: asks OP_SERVER_DESC_REQ (0xA2) for the tagged description. */
+    static final int NEW_FORMAT_CHALLENGE = 0x1234F0FF;
 
     static final String ST_IPV6 = "®";
     static final String ST_NATT_IPV6 = "§";
@@ -98,7 +102,8 @@ class NattIpv6EndToEndTest {
             Tag extension = client.identTag(ST_NATT_IPV6);
             assertNotNull(extension, "ST_NATT_IPV6 (0xA7)");
             assertEquals(Tag.TYPE_INT8, extension.type(), "u8 bit mask");
-            assertEquals(0x03, extension.unsignedValue() & 0x03, "proof over IPv6, obfuscated UDP over IPv6");
+            assertEquals(0x07, extension.unsignedValue(),
+                    "proof over IPv6, obfuscated UDP over IPv6, cross-server callback over IPv6");
         }
     }
 
@@ -126,6 +131,27 @@ class NattIpv6EndToEndTest {
         a.requestPunch(b);
         assertEquals(30, a.awaitInfo().length());
         assertEquals(30, b.awaitInfo().length());
+
+        assertNoIpv6InDescription(udp6(server).description(NEW_FORMAT_CHALLENGE));
+        Udp requester = udp6(server);
+        b.settle();
+        requester.requestForeign(server.port + 12, b.id, 0x01, randomHash(), requester.serverKey());
+        assertUnanswered(requester, server.port + 12, b);
+    }
+
+    /** The hole punch over IPv6 without the cross-server callback: no bit 0x04, and the description stays as it was. */
+    @Test
+    void withoutTheCrossServerCallbackOnlyTheHolePunchIsOffered() throws Exception {
+        RunningServer server = open(new RunningServer(PUBLIC_IPV6, false));
+        Client target = login(server, CAPS | 0x1000 | 0x100000, true);
+        assertArrayEquals(PUBLIC_IPV6_BYTES, (byte[]) target.identTag(ST_IPV6).value());
+        assertEquals(0x03, target.identTag(ST_NATT_IPV6).unsignedValue());
+        assertNoIpv6InDescription(udp6(server).description(NEW_FORMAT_CHALLENGE));
+
+        prove(target, udp6(server), server.port + 4, 0);
+        Udp requester = udp6(server);
+        requester.requestForeign(server.port + 12, target.id, 0x01, randomHash(), requester.serverKey());
+        assertUnanswered(requester, server.port + 12, target);
     }
 
     // ---- b. server key and proofs over IPv6 ----
@@ -287,6 +313,169 @@ class NattIpv6EndToEndTest {
         assertEndpoint(a6, toB);
     }
 
+    // ---- d. server description ----
+
+    @Test
+    void theNewDescriptionOffersTheCrossServerCallbackOverIpv6() throws Exception {
+        for (Udp udp : List.of(udp4(shared), udp6(shared))) {
+            byte[] description = udp.description(NEW_FORMAT_CHALLENGE);
+            List<Tag> tags = descriptionTags(description);
+            Tag ipv6 = tag(tags, ST_IPV6);
+            assertNotNull(ipv6, "ST_IPV6 (0xAE)");
+            assertEquals(Tag.TYPE_HASH, ipv6.type());
+            assertArrayEquals(PUBLIC_IPV6_BYTES, (byte[]) ipv6.value());
+            Tag extension = tag(tags, ST_NATT_IPV6);
+            assertNotNull(extension, "ST_NATT_IPV6 (0xA7)");
+            assertEquals(Tag.TYPE_INT8, extension.type(), "u8 bit mask");
+            assertEquals(0x07, extension.unsignedValue());
+        }
+    }
+
+    /** {@code <name length 2><name><description length 2><description>}, and nothing else. */
+    @Test
+    void theOldDescriptionIsUnchanged() throws Exception {
+        for (Integer challenge : new Integer[]{null, 0x12345678}) {
+            ByteBuffer b = ByteBuffer.wrap(udp6(shared).description(challenge)).order(ByteOrder.LITTLE_ENDIAN);
+            b.position(2);
+            for (int i = 0; i < 2; i++) b.position(b.position() + 2 + Short.toUnsignedInt(b.getShort(b.position())));
+            assertEquals(0, b.remaining());
+        }
+    }
+
+    static List<Tag> descriptionTags(byte[] description) {
+        ByteBuffer b = ByteBuffer.wrap(description).order(ByteOrder.LITTLE_ENDIAN);
+        assertEquals(NEW_FORMAT_CHALLENGE, b.getInt(2), "challenge echoed");
+        b.position(2 + 4);
+        return Tag.readList(b);
+    }
+
+    static void assertNoIpv6InDescription(byte[] description) {
+        List<Tag> tags = descriptionTags(description);
+        assertFalse(tags.isEmpty());
+        assertNull(tag(tags, ST_IPV6));
+        assertNull(tag(tags, ST_NATT_IPV6));
+    }
+
+    // ---- e. cross-server callback over IPv6 ----
+
+    /** On each obfuscated port: the target is woken by a 0x61, the requester answered at once, +1.2 s and +3 s. */
+    @ParameterizedTest
+    @ValueSource(ints = {12, 14})
+    void aForeignRequestOverIpv6WakesTheTargetAndIsAnsweredThreeTimes(int portOffset) throws Exception {
+        int port = shared.port + portOffset;
+        Client target = login(shared, CAPS | 0x0400 | 0x1000 | 0x100000, true);
+        Udp target6 = udp6(shared);
+        prove(target, target6, shared.port + 4, 0);
+        Udp target4 = udp4(shared);
+        prove(target, target4, shared.port + 4, 0);
+        target.settle();
+
+        Udp requester = udp6(shared);
+        int key = requester.serverKey();
+        byte[] requesterHash = randomHash();
+        requester.requestForeign(port, target.id, 0x01, requesterHash, key);
+
+        // <0 4><0 2><target ID 4><crypt 1><target hash 16><target IPv6 16><target UDP6 2>
+        byte[] expected = ByteBuffer.allocate(47).order(ByteOrder.LITTLE_ENDIAN).put((byte) 0xE3).put((byte) 0xA7)
+                .putInt(0).putShort((short) 0).putInt((int) target.id).put((byte) 0x83).put(target.hash)
+                .put(ipv6Loopback().getAddress()).putShort((short) target6.localPort()).array();
+        long[] at = new long[3];
+        for (int i = 0; i < at.length; i++) {
+            byte[] answer = UdpObfuscationCompatibilityTest.clientDecrypt(requester.receive(port, WAIT_MS), key);
+            at[i] = System.nanoTime();
+            assertNotNull(answer, "obfuscated with the requester's key");
+            assertEquals(HexFormat.of().formatHex(expected), HexFormat.of().formatHex(answer), "copy " + (i + 1));
+        }
+        // Lower bounds only, with room for a slow machine: the first may be read late
+        assertTrue(at[1] - at[0] >= TimeUnit.MILLISECONDS.toNanos(700), "second copy at +1.2 s");
+        assertTrue(at[2] - at[0] >= TimeUnit.MILLISECONDS.toNanos(2_300), "third copy at +3 s");
+
+        List<Packet> sent = target.settle();
+        assertTrue(sent.stream().noneMatch(p -> p.opcode() == 0x37), "0x37 cannot carry an IPv6 address");
+        List<Packet> wakes = sent.stream().filter(p -> p.opcode() == 0x61).toList();
+        assertEquals(1, wakes.size(), "woken once, whatever the copies of the answer");
+        assertEquals(54, wakes.getFirst().data().length);
+        Info wake = Info.read(wakes.getFirst().data());
+        assertEquals("00000000", wake.peerIp());
+        assertEquals(0, wake.peerTcp());
+        assertEquals(0, wake.peerUdp());
+        assertArrayEquals(requesterHash, wake.peerHash());
+        assertEquals(1, wake.role());
+        assertEquals(0xFFFFFFFFL, wake.peerId());
+        assertEquals(0x01, wake.peerCrypt());
+        assertEquals("7f000001", wake.ownIp(), "the target's own fresh IPv4 0x9F endpoint");
+        assertEquals(target4.localPort(), wake.ownUdp());
+        assertEndpoint(requester, wake);
+    }
+
+    /** The target's own endpoint is zeros without an IPv4 0x9F, and 0x80 needs a side that asks for the crypt layer. */
+    @Test
+    void aForeignWakeWithoutAnIpv4KeepaliveHasNoOwnEndpoint() throws Exception {
+        Client target = login(shared, CAPS, true);
+        Udp target6 = udp6(shared);
+        prove(target, target6, shared.port + 4, 0);
+
+        Udp requester = udp6(shared);
+        int key = requester.serverKey();
+        requester.requestForeign(shared.port + 12, target.id, 0x01, randomHash(), key);
+        Info wake = target.awaitInfo();
+        assertEquals(54, wake.length());
+        assertEquals("00000000", wake.ownIp());
+        assertEquals(0, wake.ownUdp());
+        assertEndpoint(requester, wake);
+
+        byte[] answer = UdpObfuscationCompatibilityTest.clientDecrypt(requester.receive(shared.port + 12, WAIT_MS), key);
+        assertNotNull(answer);
+        assertEquals(47, answer.length);
+        assertEquals(0x01, answer[2 + 10], "the target's crypt options, without 0x80");
+    }
+
+    @Test
+    void anyOtherForeignRequestGetsNoAnswerAndNoWake() throws Exception {
+        Client target = login(shared, CAPS | 0x0400 | 0x1000 | 0x100000, true);
+        prove(target, udp6(shared), shared.port + 4, 0);
+        Client withoutProof = login(shared, CAPS | 0x0400 | 0x1000 | 0x100000, true);
+        prove(withoutProof, udp4(shared), shared.port + 4, 0);
+        Udp requester = udp6(shared);
+        int key = requester.serverKey();
+        int port = shared.port + 12;
+
+        // The hash is required over IPv6, where it is optional over IPv4
+        requester.requestForeign(port, target.id, 0x01, null, key);
+        assertUnanswered(requester, port, target);
+        // One byte short of it
+        requester.requestForeign(port, target.id, 0x01, new byte[15], key);
+        assertUnanswered(requester, port, target);
+        // Plain
+        requester.requestForeign(shared.port + 4, target.id, 0x01, randomHash(), 0);
+        assertUnanswered(requester, shared.port + 4, target);
+        // A target that proved no IPv6 endpoint
+        requester.requestForeign(port, withoutProof.id, 0x01, randomHash(), key);
+        assertUnanswered(requester, port, withoutProof);
+        // A requester that requires the crypt layer, from a target that does not support it
+        Client noCrypt = login(shared, CAPS & ~0x0200, true);
+        prove(noCrypt, udp6(shared), shared.port + 4, 0);
+        requester.requestForeign(port, noCrypt.id, 0x07, randomHash(), key);
+        assertUnanswered(requester, port, noCrypt);
+    }
+
+    /**
+     * Neither an answer nor a wake: the server answers a status request sent after the 0xA6 to the same port, handled
+     * in order by one thread, and an OP_GETSERVERLIST of the target sent after that.
+     */
+    static void assertUnanswered(Udp requester, int port, Client target) throws Exception {
+        requester.barrier(port);
+        for (Packet p : target.settle()) {
+            assertTrue(p.opcode() != 0x61 && p.opcode() != 0x37, "woken by 0x" + Integer.toHexString(p.opcode() & 0xFF));
+        }
+    }
+
+    static byte[] randomHash() {
+        byte[] hash = new byte[16];
+        ThreadLocalRandom.current().nextBytes(hash);
+        return hash;
+    }
+
     static void assertPeer(Client peer, int crypt, Info info) {
         assertArrayEquals(peer.hash, info.peerHash());
         assertEquals(peer.id, info.peerId());
@@ -385,6 +574,10 @@ class NattIpv6EndToEndTest {
         }
     }
 
+    static Tag tag(List<Tag> tags, String name) {
+        return tags.stream().filter(t -> t.name().equals(name)).findFirst().orElse(null);
+    }
+
     <T extends AutoCloseable> T open(T resource) {
         opened.add(resource);
         return resource;
@@ -445,7 +638,7 @@ class NattIpv6EndToEndTest {
         }
 
         Tag identTag(String name) {
-            return identTags.stream().filter(t -> t.name().equals(name)).findFirst().orElse(null);
+            return tag(identTags, name);
         }
 
         byte[] token() {
@@ -596,6 +789,26 @@ class NattIpv6EndToEndTest {
             assertEquals((byte) 0x97, b.get(1));
             assertEquals(challenge, b.getInt(2));
             return b.getInt(2 + 36);
+        }
+
+        /** OP_SERVER_DESC_RES (0xA3), headers included, for a request with this challenge, or without one. */
+        byte[] description(Integer challenge) throws IOException {
+            int port = server.port + 4;
+            send(port, datagram(0xA2, challenge == null ? new byte[0]
+                    : ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(challenge).array()));
+            byte[] answer = receive(port, WAIT_MS);
+            assertEquals((byte) 0xE3, answer[0]);
+            assertEquals((byte) 0xA3, answer[1]);
+            return answer;
+        }
+
+        /** 0xA6 {@code <target ID 4><0 4><crypt 1>[<user hash 16>]}, obfuscated when {@code key} is not 0. */
+        void requestForeign(int port, long targetId, int crypt, byte[] hash, int key) throws Exception {
+            ByteBuffer b = ByteBuffer.allocate(9 + (hash == null ? 0 : hash.length)).order(ByteOrder.LITTLE_ENDIAN)
+                    .putInt((int) targetId).putInt(0).put((byte) crypt);
+            if (hash != null) b.put(hash);
+            byte[] request = datagram(0xA6, b.array());
+            send(port, key == 0 ? request : UdpObfuscationCompatibilityTest.clientEncrypt(request, key));
         }
 
         /**

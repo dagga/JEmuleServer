@@ -680,8 +680,9 @@ open over IPv6. See [doc/ipv6.md](doc/ipv6.md#4-ipv6-hole-punch).
 With `natCallbackCrossServer=true` as well (off by default), a client logged in to another server may ask this
 server to wake one of these LowIDs (`0xA6` with requester ID 0, ed2k-server's cross-server NAT callback), announced
 with `0x100000` in the UDP flags. The requester gets the target's UDP endpoint only when the target announced the
-hole-punch extension; requests are limited per source IP and per target. See
-[doc/nat-callback-cross-server.md](doc/nat-callback-cross-server.md).
+hole-punch extension; requests are limited per source IP and per target. When the hole punch also runs over IPv6
+(`publicIpv6`), such a client may ask over IPv6 too, for a LowID that sent a proven `0x9F` over IPv6: both get the
+other's IPv6 endpoint. See [doc/nat-callback-cross-server.md](doc/nat-callback-cross-server.md).
 
 ## Kademlia Search Bridge
 

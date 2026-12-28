@@ -141,13 +141,14 @@ punch"), which aMule master, eMuleQt and eNode-go speak (#157). It is off by def
 | Direction | Element | Value | Meaning |
 |---|---|---|---|
 | server → client | `OP_SERVERIDENT` tag `ST_IPV6` | `0xAE`, `TAGTYPE_HASH`, 16 raw bytes | `publicIpv6`, where the client sends its `0x9F` |
-| server → client | `OP_SERVERIDENT` tag `ST_NATT_IPV6` | `0xA7`, uint8 bit mask | `0x01`: the proof `0x9F` is taken over IPv6 and `0x61` may have 54 bytes; `0x02`: obfuscated UDP is taken over IPv6 |
+| server → client | `OP_SERVERIDENT` tag `ST_NATT_IPV6` | `0xA7`, uint8 bit mask | `0x01`: the proof `0x9F` is taken over IPv6 and `0x61` may have 54 bytes; `0x02`: obfuscated UDP is taken over IPv6; `0x04`: so is the cross-server NAT callback |
 | client → server, UDP over IPv6 | `0x9F` `OP_NATT_KEEPALIVE` | `<user hash 16><counter 4><mac 16>` | the proof form only, plain to TCP + 4, or obfuscated to TCP + 12 or TCP + 14 |
 | server → client, TCP | `0x61` `OP_LOWID_HOLEPUNCH_INFO` | the 36 bytes known over IPv4, then `<peer IPv6 16><peer IPv6 UDP port 2>` at offset 36 | 54 bytes, when both sides have a fresh IPv6 endpoint |
 
 - **Announcement.** The two tags go together, only to a client that gets the session token (`ST_NATT_TOKEN`): an
   unsolicited tag makes some mods drop the connection. Bit `0x01` needs TCP + 4 bound over IPv6, bit `0x02` also
-  TCP + 12 and TCP + 14.
+  TCP + 12 and TCP + 14, bit `0x04` also `natCallbackCrossServer`. With bit `0x04`, both tags are in the server
+  description over UDP too (`0xA3`, new format), for the clients of other servers.
 - **Keepalive.** An accepted proof fills an IPv6 slot of the session (address, port, time), kept 600 s, and never
   changes the IPv4 endpoint nor the announced UDP port. The counter is shared by both families, so a proof seen over
   one cannot be played again over the other. The user hash alone is never believed over IPv6.
@@ -159,6 +160,9 @@ punch"), which aMule master, eMuleQt and eNode-go speak (#157). It is off by def
   survives a change of temporary address. The client gets it over IPv6 like over IPv4: from the status reply (`0x97`)
   of a request to TCP + 4 or of a crypt ping to TCP + 12.
 
+- **Clients of other servers.** With `natCallbackCrossServer`, a client logged in to another server can ask for the
+  IPv6 endpoint of a LowID here (#158): see [Cross-server NAT callback](nat-callback-cross-server.md#over-ipv6).
+
 The console `nat` command and the panel's "NAT traversal" tile count the proofs taken over IPv6 and the 54-byte
 `0x61`.
 
@@ -166,6 +170,7 @@ The console `nat` command and the panel's "NAT traversal" tile count the proofs 
 
 Integration tests use `InetAddress.getLoopbackAddress()`, so they pass whether the loopback is `127.0.0.1` or `::1`.
 The dial-back tests use `::1` and are skipped when the JVM or the host has no IPv6. So is `NattIpv6EndToEndTest`, which
-runs the IPv6 hole punch against a real server, with TCP and UDP sockets on the loopback addresses.
+runs the IPv6 hole punch and the cross-server callback over IPv6 against a real server, with TCP and UDP sockets on the
+loopback addresses.
 `FirewallCheckerTest` dials a test client that requires the crypt layer over `127.0.0.1` and `::1`; that client plays
 the receiving side of the obfuscated handshake, written from eMule's protocol description.

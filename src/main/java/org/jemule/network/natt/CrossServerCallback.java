@@ -25,7 +25,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.DatagramSocket;
-import java.net.Inet4Address;
+import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -43,16 +43,18 @@ import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 
 /**
- * Cross-server NAT callback (ed2k-server 0.9.86, andrey23127/ed2k-server#40; aMule master a6d6290be0,
- * docs/NAT_T_Protocol.md "Cross-server NAT callback"; eNode-go ed2k/natcallback.go; doc/nat-callback-cross-server.md).
- * A client logged in to another server, which learnt a LowID source and its server by source exchange, asks this
- * server to wake that LowID:
+ * Cross-server NAT callback, over IPv4 and over IPv6.
+ * <p>
+ * Over IPv4 (ed2k-server 0.9.86, andrey23127/ed2k-server#40; aMule master a6d6290be0, docs/NAT_T_Protocol.md
+ * "Cross-server NAT callback"; eNode-go ed2k/natcallback.go; doc/nat-callback-cross-server.md): a client logged in to
+ * another server, which learnt a LowID source and its server by source exchange, asks this server to wake that LowID:
  * <ol>
  *   <li>requester to this server, UDP, server-key obfuscated: OP_NAT_CALLBACKREQUEST (0xA6)
- *       {@code <target ID 4><0 4>[<crypt 1>]}. The key is derived from the sender's IP, so a request that decodes
- *       proves its address; its source port is the requester's endpoint;</li>
+ *       {@code <target ID 4><0 4>[<crypt 1>[<hash 16>]]}. The key is derived from the sender's IP, so a request that
+ *       decodes proves its address; its source port is the requester's endpoint;</li>
  *   <li>this server to the target, TCP: OP_NAT_CALLBACKREQUESTED (0x37)
- *       {@code <requester IP 4><requester UDP port 2><0 4><crypt 1>}, no hash;</li>
+ *       {@code <requester IP 4><requester UDP port 2><0 4><crypt 1>}, and the requester's hash to a
+ *       target with the extension when both use the crypt layer (JEmuleServer#154);</li>
  *   <li>this server to the requester, UDP, obfuscated with its key, from the port the request came to:
  *       OP_NAT_CALLBACKREQUESTED_UDP (0xA7) {@code <target IP 4><target UDP port 2><target ID 4><crypt 1><hash 16>},
  *       on the target's next OP_NATT_KEEPALIVE (0x9F), or after {@link #KEEPALIVE_WAIT_MS} with its last one; then
@@ -61,24 +63,43 @@ import java.util.function.Predicate;
  * {@link NatCallbackService} checks the obfuscation and hands requester ID 0 here
  * ({@link NatCallbackService#handleForeignRequest}); the target's 0x9F reaches {@link #onTargetKeepalive} through
  * {@link NatCallbackService#onKeepalive}. Only the requesters of a target that announced ed2k-server's hole-punch
- * extension (SRVCAP_HOLEPUNCH_EXTENSION in CT_SERVER_FLAGS) get an answer: such a target answers a wake with its 0x9F burst, punches and waits to be dialled.
- * A Lugdunum-only target gets the 0x37 alone and dials the requester itself. Every refusal is silent, so the path
- * tells nobody who is online. The limits are ed2k-server's, which aMule's requester stays under
- * (a burst of 5, then one every 2 s, 30 targets in 10 minutes per server).
+ * extension (SRVCAP_HOLEPUNCH_EXTENSION in CT_SERVER_FLAGS) get an answer: such a target answers a wake with its 0x9F
+ * burst, punches and waits to be dialled. A Lugdunum-only target gets the 0x37 alone and dials the requester itself.
+ * <p>
+ * Over IPv6 (JEmuleServer#158, andrey23127/ed2k-server#70, eNode-go 0.5.45), for a target whose fresh IPv6 0x9F the
+ * server holds ({@link NatCallbackService#freshKeepalive6}), whatever login bits it announced:
+ * <ol>
+ *   <li>the same 0xA6 with the requester's hash, which is required: {@code <target ID 4><0 4><crypt 1><hash 16>}. The
+ *       key is the one of the sender's /64;</li>
+ *   <li>this server to the target, always TCP: the 54-byte OP_LOWID_HOLEPUNCH_INFO (0x61) of the hole punch
+ *       ({@link LowIdHolePunch#info}), with the peer's IPv4 and ports zero, the requester's hash, crypt options and
+ *       IPv6 endpoint, role 1, the peer ID {@link #FOREIGN_V6_PEER_ID}, and the target's own IPv4 0x9F endpoint, zeros
+ *       without a fresh one;</li>
+ *   <li>this server to the requester, at once since the endpoint is known: 0xA7
+ *       {@code <0 4><0 2><target ID 4><crypt 1><hash 16><target IPv6 16><target IPv6 UDP port 2>}, then again at
+ *       +1.2 s and +3 s.</li>
+ * </ol>
+ * Every refusal is silent, so the path tells nobody who is online. The limits are ed2k-server's, which aMule's
+ * requester stays under (a burst of 5, then one every 2 s, 30 targets in 10 minutes per server). Over IPv6 a source is
+ * a /64 for the request rate and a /48 for the distinct targets; the wakes per target and the server's limits are
+ * shared by both families.
  */
 public final class CrossServerCallback {
 
     private static final Logger log = LoggerFactory.getLogger(CrossServerCallback.class);
 
-    /** Requests per source IP: a burst of 10, then one a second (ed2k-server). */
+    /** Requests per source IPv4 or IPv6 /64: a burst of 10, then one a second (ed2k-server). */
     static final int ADDRESS_BURST = 10;
     static final long ADDRESS_REFILL_MS = 1_000;
-    /** Distinct target IDs per source IP in {@link #TARGET_WINDOW_MS}, known or not: stops a sweep over LowIDs. */
+    /**
+     * Distinct target IDs per source IPv4 or IPv6 /48 in {@link #TARGET_WINDOW_MS}, known or not: stops a sweep over
+     * LowIDs. A /48 because one subscriber may hold many /64s (ed2k-server#70).
+     */
     static final int TARGETS_PER_ADDRESS = 60;
     static final long TARGET_WINDOW_MS = 600_000;
     /**
-     * Wakes (0x37) per target in {@link #WAKE_WINDOW_MS}: nobody can flood a client with notices. A wake also takes a
-     * token from the target's same-server notice rate.
+     * Wakes (0x37, or 0x61 over IPv6) per target in {@link #WAKE_WINDOW_MS}, both families together: nobody can flood a
+     * client with notices. A wake also takes a token from the target's same-server notice rate.
      */
     static final int WAKES_PER_TARGET = 6;
     static final long WAKE_WINDOW_MS = 60_000;
@@ -93,9 +114,20 @@ public final class CrossServerCallback {
     static final int MAX_WAITING_PER_TARGET = 4;
     /** Requests waiting or being answered, for the whole server. */
     static final int MAX_IN_FLIGHT = 1_024;
-    /** Source IPs and targets whose limits are tracked; a new one beyond is refused until older ones expire. */
+    /**
+     * Sources (IPv4, /64 and /48 apart) and targets whose limits are tracked; a new one beyond is refused until older
+     * ones expire.
+     */
     static final int MAX_TRACKED = 8_192;
     private static final long PRUNE_EVERY_MS = 10_000;
+
+    /**
+     * Peer ID of an IPv6 wake: no LowID, so that the target matches it to no 0x60 of its own (ed2k-server; eMuleQt may
+     * match 0).
+     */
+    static final long FOREIGN_V6_PEER_ID = 0xFFFFFFFFL;
+    /** Body of the 0xA7 over IPv6: the 27 bytes of the IPv4 one, then the target's IPv6 address and UDP port. */
+    static final int ANSWER_V6_LENGTH = 45;
 
     /** Crypt options, CT_SERVER_FLAGS bits 9-11 shifted down: crypt layer supported, requested, required. */
     static final int CRYPT_SUPPORT = 0x01;
@@ -106,20 +138,22 @@ public final class CrossServerCallback {
 
     /** What became of a request: one counter each. */
     public enum Outcome {
-        /** Woken; its requester waits for the target's endpoint. */
+        /** Woken; its requester waits for the target's endpoint, or over IPv6 has it already. */
         WOKEN,
         /** Woken; a Lugdunum-only target, whose requester gets no answer (it dials the requester itself). */
         WOKEN_WITHOUT_ANSWER,
-        /** From an IPv6 address, which neither 0x37 nor 0xA7 can carry. */
-        NOT_IPV4,
+        /** Over IPv6, without the requester's user hash or with one of zeros. */
+        NO_HASH,
         /** Refused by the IP filter. */
         BLOCKED,
-        /** Over the source IP's request rate. */
+        /** Over the request rate of the source IPv4 or /64. */
         RATE_LIMITED,
-        /** Over the source IP's distinct targets. */
+        /** Over the distinct targets of the source IPv4 or /48. */
         TOO_MANY_TARGETS,
         /** No such LowID here, or it did not opt in to the NAT callback. */
         UNKNOWN_TARGET,
+        /** Over IPv6, a target without a fresh IPv6 0x9F: it cannot be reached there. */
+        NO_IPV6_ENDPOINT,
         /** One side requires the crypt layer and the other cannot use it. */
         CRYPT_MISMATCH,
         /** The same requester endpoint already waits for this target, or is being answered. */
@@ -199,6 +233,9 @@ public final class CrossServerCallback {
     private final Map<InetAddress, Bucket> addressRates = new HashMap<>();
     /** Per source IP: target ID to the last time it was named. */
     private final Map<InetAddress, LinkedHashMap<Long, Long>> addressTargets = new HashMap<>();
+    /** The same per IPv6 /64 and per /48, apart: IPv6 prefixes are plenty, and must not crowd the IPv4 sources out. */
+    private final Map<Long, Bucket> rates64 = new HashMap<>();
+    private final Map<Long, LinkedHashMap<Long, Long>> targets48 = new HashMap<>();
     /** Per target ID: the times of its last wakes. */
     private final Map<Long, ArrayDeque<Long>> targetWakes = new HashMap<>();
     private final Bucket globalRate;
@@ -206,6 +243,8 @@ public final class CrossServerCallback {
     private final Map<Outcome, AtomicLong> outcomes = new EnumMap<>(Outcome.class);
     private final AtomicLong answers = new AtomicLong();
     private final AtomicLong wakesWithHash = new AtomicLong();
+    private final AtomicLong wakesIpv6 = new AtomicLong();
+    private final AtomicLong answersIpv6 = new AtomicLong();
 
     CrossServerCallback(NatCallbackService service, Predicate<InetAddress> blocked, LongSupplier clock) {
         this.service = service;
@@ -223,7 +262,7 @@ public final class CrossServerCallback {
      *
      * @param targetId the LowID to wake
      * @param crypt    the requester's crypt options, {@code (CT_SERVER_FLAGS >> 9) & 7}, 0 if it sent none
-     * @param from     source address of the request: the requester's endpoint with {@code port}
+     * @param from     source address of the request: the requester's endpoint with {@code port}, 1 to 65535
      * @param socket   the server socket it reached, which the answer leaves from
      */
     public Outcome onRequest(long targetId, int crypt, InetAddress from, int port, DatagramSocket socket) {
@@ -232,11 +271,13 @@ public final class CrossServerCallback {
 
     /**
      * {@link #onRequest(long, int, InetAddress, int, DatagramSocket)} with the requester's user hash, sent after the
-     * crypt byte (JEmuleServer#154), null if absent.
+     * crypt byte (JEmuleServer#154), null if absent. An IPv6 request needs it.
      */
     public Outcome onRequest(long targetId, int crypt, byte[] requesterHash, InetAddress from, int port,
                              DatagramSocket socket) {
-        Outcome outcome = admit(targetId, crypt, requesterHash, from, port, socket);
+        Outcome outcome = from instanceof Inet6Address
+                ? admitIpv6(targetId, crypt & 0x07, requesterHash, from, port, socket)
+                : admit(targetId, crypt, requesterHash, from, port, socket);
         outcomes.get(outcome).incrementAndGet();
         if (outcome == Outcome.WOKEN || outcome == Outcome.WOKEN_WITHOUT_ANSWER) {
             log.debug("Cross-server NAT callback: {}:{} woke {} ({})", from.getHostAddress(), port, targetId, outcome);
@@ -249,7 +290,6 @@ public final class CrossServerCallback {
 
     private Outcome admit(long targetId, int crypt, byte[] requesterHash, InetAddress from, int port,
                           DatagramSocket socket) {
-        if (!(from instanceof Inet4Address) || port < 1 || port > 0xFFFF) return Outcome.NOT_IPV4;
         if (blocked.test(from)) return Outcome.BLOCKED;
         // Not refused when a client is logged in here from the same address (eNode-go does): two clients behind one
         // NAT on two servers is ordinary, and ed2k-server forwards such requests (ed2k-server#40, 0.9.87 numbers)
@@ -260,14 +300,8 @@ public final class CrossServerCallback {
         synchronized (this) {
             long now = clock.getAsLong();
             pruneIfDue(now);
-            Bucket rate = addressRates.get(from);
-            if (rate == null) {
-                if (addressRates.size() >= MAX_TRACKED) return Outcome.RATE_LIMITED;
-                rate = new Bucket(ADDRESS_BURST, ADDRESS_REFILL_MS, now);
-                addressRates.put(from, rate);
-            }
-            if (!rate.take(now)) return Outcome.RATE_LIMITED;
-            if (!nameTarget(from, targetId, now)) return Outcome.TOO_MANY_TARGETS;
+            if (!allowRequest(addressRates, from, now)) return Outcome.RATE_LIMITED;
+            if (!nameTarget(addressTargets, from, targetId, now)) return Outcome.TOO_MANY_TARGETS;
 
             // A logged-in LowID of this server that opted in to the callback (0x1000). A client with the hole punch
             // alone has a session too, but never asked for a 0x37: refused, as on the same-server path
@@ -300,6 +334,54 @@ public final class CrossServerCallback {
         if (wake.length > 11) wakesWithHash.incrementAndGet();
         deliverWake(target, wake);
         return answered ? Outcome.WOKEN : Outcome.WOKEN_WITHOUT_ANSWER;
+    }
+
+    /**
+     * A request over IPv6 (JEmuleServer#158), checked in the order of ed2k-server's handle_foreign_v6, then against the
+     * limits of the IPv4 path. The target needs no login bit: its IPv6 0x9F says that it reads the 54-byte 0x61.
+     */
+    private Outcome admitIpv6(long targetId, int crypt, byte[] requesterHash, InetAddress from, int port,
+                              DatagramSocket socket) {
+        if (requesterHash == null || requesterHash.length != 16 || isZero(requesterHash)) return Outcome.NO_HASH;
+        if (blocked.test(from)) return Outcome.BLOCKED;
+        UdpEndpoint requester = new UdpEndpoint(from, port);
+        long prefix64 = ByteBuffer.wrap(from.getAddress()).getLong();
+        NatCallbackService.Session target;
+        byte[] wake;
+        Pending pending;
+        synchronized (this) {
+            long now = clock.getAsLong();
+            pruneIfDue(now);
+            if (!allowRequest(rates64, prefix64, now)) return Outcome.RATE_LIMITED;
+            if (!nameTarget(targets48, prefix64 >>> 16, targetId, now)) return Outcome.TOO_MANY_TARGETS;
+
+            target = targetId >= 1 && targetId <= 0x00FFFFFFL ? service.session(targetId) : null;
+            if (target == null) return Outcome.UNKNOWN_TARGET;
+            UdpEndpoint endpoint = service.freshKeepalive6(target);
+            if (endpoint == null) return Outcome.NO_IPV6_ENDPOINT;
+            // The requester gets the target's hash, as from an extension target over IPv4
+            if (!cryptCompatible(true, crypt, target.client.cryptOptions())) return Outcome.CRYPT_MISMATCH;
+            Key key = new Key(requester, targetId);
+            if (inFlight.containsKey(key)) return Outcome.IN_FLIGHT;
+            if (!allowWake(targetId, now)) return Outcome.TARGET_RATE_LIMITED;
+            if (inFlight.size() >= MAX_IN_FLIGHT) return Outcome.BUSY;
+            if (!globalRate.take(now)) return Outcome.BUSY;
+            if (!target.asTarget.tryTake(now)) return Outcome.TARGET_RATE_LIMITED;
+            // The target's own IPv4 endpoint goes along: some clients read zeros as "no fresh endpoint" and forget
+            // the one they knew (#158, last comment)
+            wake = LowIdHolePunch.info(new LowIdHolePunch.Endpoint(0, 0), 0, requesterHash, 1, FOREIGN_V6_PEER_ID,
+                    crypt, service.freshKeepalive(target), requester);
+            // Answered from the start, so it never counts among the requests waiting for an IPv4 0x9F
+            pending = new Pending(requester, target, crypt, socket, now);
+            setAnswer(pending, answerIpv6(target, crypt, endpoint), now);
+            inFlight.put(key, pending);
+            answersIpv6.incrementAndGet();
+        }
+        wakesIpv6.incrementAndGet();
+        service.transport().sendTcp(target.client,
+                new Packet(Packet.PROTOCOL_ED2K, NatOpcodes.OP_LOWID_HOLEPUNCH_INFO, wake));
+        send(List.of(pending), "request");
+        return Outcome.WOKEN;
     }
 
     /**
@@ -358,10 +440,30 @@ public final class CrossServerCallback {
         a.putInt((int) p.targetId);
         a.put((byte) answerCrypt(p.target.client.cryptOptions(), p.requesterCrypt));
         a.put(p.target.client.userHash(), 0, 16);
-        p.answer = a.array();
+        setAnswer(p, a.array(), now);
+        log.debug("Cross-server NAT callback: endpoint {} of {} to {}", endpoint, p.targetId, p.requester);
+    }
+
+    /** Gives {@code p} its answer, sent by the caller now and by {@link #tick} twice more. */
+    private void setAnswer(Pending p, byte[] answer, long now) {
+        p.answer = answer;
         for (long offset : RESEND_OFFSETS_MS) p.resends.add(now + offset);
         answers.incrementAndGet();
-        log.debug("Cross-server NAT callback: endpoint {} of {} to {}", endpoint, p.targetId, p.requester);
+    }
+
+    /** The 0xA7 datagram over IPv6: the IPv4 one with address and port zero, then {@code target}'s {@code endpoint}. */
+    private static byte[] answerIpv6(NatCallbackService.Session target, int requesterCrypt, UdpEndpoint endpoint) {
+        return ByteBuffer.allocate(2 + ANSWER_V6_LENGTH).order(ByteOrder.LITTLE_ENDIAN)
+                .put(Packet.PROTOCOL_ED2K)
+                .put(NatOpcodes.OP_NAT_CALLBACKREQUESTED_UDP)
+                .putInt(0)
+                .putShort((short) 0)
+                .putInt((int) target.lowId)
+                .put((byte) answerCrypt(target.client.cryptOptions(), requesterCrypt))
+                .put(target.client.userHash(), 0, 16)
+                .put(endpoint.address().getAddress())
+                .putShort((short) endpoint.port())
+                .array();
     }
 
     private void send(List<Pending> due, String why) {
@@ -446,12 +548,25 @@ public final class CrossServerCallback {
         return !requesterBlocks && !targetBlocks;
     }
 
-    private boolean nameTarget(InetAddress from, long targetId, long now) {
-        LinkedHashMap<Long, Long> named = addressTargets.get(from);
+    /** Takes one request from the allowance of {@code source}, an IPv4 address or an IPv6 /64. */
+    private static <K> boolean allowRequest(Map<K, Bucket> rates, K source, long now) {
+        Bucket rate = rates.get(source);
+        if (rate == null) {
+            if (rates.size() >= MAX_TRACKED) return false;
+            rate = new Bucket(ADDRESS_BURST, ADDRESS_REFILL_MS, now);
+            rates.put(source, rate);
+        }
+        return rate.take(now);
+    }
+
+    /** Counts {@code targetId} among those named by {@code source}, an IPv4 address or an IPv6 /48. */
+    private static <K> boolean nameTarget(Map<K, LinkedHashMap<Long, Long>> targets, K source, long targetId,
+                                          long now) {
+        LinkedHashMap<Long, Long> named = targets.get(source);
         if (named == null) {
-            if (addressTargets.size() >= MAX_TRACKED) return false;
+            if (targets.size() >= MAX_TRACKED) return false;
             named = new LinkedHashMap<>();
-            addressTargets.put(from, named);
+            targets.put(source, named);
         }
         named.values().removeIf(at -> now - at >= TARGET_WINDOW_MS);
         if (!named.containsKey(targetId) && named.size() >= TARGETS_PER_ADDRESS) return false;
@@ -489,14 +604,25 @@ public final class CrossServerCallback {
         if (now - prunedAt < PRUNE_EVERY_MS) return;
         prunedAt = now;
         addressRates.values().removeIf(b -> b.full(now));
-        addressTargets.values().removeIf(named -> {
-            named.values().removeIf(at -> now - at >= TARGET_WINDOW_MS);
-            return named.isEmpty();
-        });
+        rates64.values().removeIf(b -> b.full(now));
+        pruneTargets(addressTargets, now);
+        pruneTargets(targets48, now);
         targetWakes.values().removeIf(wakes -> {
             while (!wakes.isEmpty() && now - wakes.peekFirst() >= WAKE_WINDOW_MS) wakes.pollFirst();
             return wakes.isEmpty();
         });
+    }
+
+    private static void pruneTargets(Map<?, LinkedHashMap<Long, Long>> targets, long now) {
+        targets.values().removeIf(named -> {
+            named.values().removeIf(at -> now - at >= TARGET_WINDOW_MS);
+            return named.isEmpty();
+        });
+    }
+
+    /** Sources whose limits are tracked, both families. */
+    synchronized int trackedSources() {
+        return addressRates.size() + addressTargets.size() + rates64.size() + targets48.size();
     }
 
     /** How many requests ended with {@code outcome}. */
@@ -504,14 +630,24 @@ public final class CrossServerCallback {
         return outcomes.get(outcome).get();
     }
 
-    /** Answers given to requesters, resends not counted. */
+    /** Answers given to requesters over IPv4 and IPv6, resends not counted. */
     public long answers() {
         return answers.get();
     }
 
-    /** Wakes that carried the requester's user hash (JEmuleServer#154). */
+    /** IPv4 wakes that carried the requester's user hash (JEmuleServer#154); an IPv6 one always does. */
     public long wakesWithHash() {
         return wakesWithHash.get();
+    }
+
+    /** Wakes for a request over IPv6 (JEmuleServer#158), among those of {@link Outcome#WOKEN}. */
+    public long wakesIpv6() {
+        return wakesIpv6.get();
+    }
+
+    /** Answers given over IPv6, among {@link #answers}. */
+    public long answersIpv6() {
+        return answersIpv6.get();
     }
 
     /** Requests waiting for the target's 0x9F or being answered. */
