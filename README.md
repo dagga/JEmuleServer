@@ -626,6 +626,10 @@ client, which must not obtain the HighID in its place.
 
 The server therefore needs to open outgoing TCP connections to the clients.
 
+The sessions of a relay (see [Relay server](#relay-server)) get a LowID without this test, as nothing listens on the
+port they announce: those logging in under the relay's name from an address of `relayClients`. Any other client is
+tested, from the same address too.
+
 A LowID source is of use to a HighID, which asks the server to call it back, but not to a LowID: eMule and aMule drop
 LowID sources while they are LowID (`CPartFile::CanAddSource()`) and cannot have a client of the same server called
 back. The answer to `OP_GETSOURCES` (`_OBFU`) of a LowID therefore holds the HighID sources, the LowID sources it gets

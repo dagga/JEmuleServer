@@ -756,6 +756,11 @@ public class Server {
         return serverGossip.isServer(address) || serverRelay.isRelayServer(address);
     }
 
+    /** Whether {@code address} is one of the relay servers of {@code relayClients}, as configured now. */
+    public boolean isRelayClient(InetAddress address) {
+        return relayFeedReceiver.allowed(address);
+    }
+
     /** The eD2K servers banned by the administrator. */
     public ServerBans getServerBans() {
         return serverBans;

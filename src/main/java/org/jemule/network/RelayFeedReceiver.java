@@ -99,8 +99,11 @@ final class RelayFeedReceiver {
         this.ingestion = ingestion;
     }
 
-    /** Whether {@code address} is one of the relay servers of {@code relayClients}. */
-    boolean allowed(InetAddress address) {
+    /**
+     * Whether {@code address} is one of the relay servers of {@code relayClients}. Synchronized: the feed and the logins
+     * ask from several threads, and the filter must stay the one of {@code filterOf} when the setting changes.
+     */
+    synchronized boolean allowed(InetAddress address) {
         String clients = config.get().clients();
         if (clients.isEmpty() || address == null) return false; // an empty list allows nobody, not the loopback
         if (!clients.equals(filterOf)) {
