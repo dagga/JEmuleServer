@@ -113,7 +113,8 @@ public class ClientHandler implements Runnable, ClientContext {
             log.info("Client connected: {}", remoteAddr);
             broadcastEvent(ClientEvent.CONNECTED, remoteAddr, "anonymous", "Client connected");
 
-            if (!floodProtector.allow(socket.getInetAddress())) {
+            // A relay is only known by its name after the login: its address is enough to let it connect
+            if (!floodProtector.allow(socket.getInetAddress()) && !isFromRelayClient()) {
                 log.warn("Flood blocked: {}", socket.getInetAddress());
                 return;
             }
@@ -155,7 +156,9 @@ public class ClientHandler implements Runnable, ClientContext {
                     }
 
                     Packet nextP = Packet.read(in, config.maxPacketSize());
-                    if (floodProtector.allow(socket.getInetAddress())) {
+                    // A relay sends the requests of all its clients from one address: it is not held to the limit of one
+                    // client, nor does it use up that of the clients sharing its address
+                    if (LoginHandler.isRelaySession(this, state) || floodProtector.allow(socket.getInetAddress())) {
                         packetProcessor.processPacket(this, nextP, out);
                     }
                 } catch (java.net.SocketTimeoutException e) {

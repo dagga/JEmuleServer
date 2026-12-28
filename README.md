@@ -1,9 +1,9 @@
 # JEmuleServer
 
-JEmuleServer is an eMule server written in Java (version 1.7.10).
+JEmuleServer is an eMule server written in Java (version 1.7.11).
 
 Downloads (installers and JAR) are on the [releases page](https://github.com/dagga/JEmuleServer/releases); the changes
-of each version are described in `doc/release-notes-v<version>.md` (latest: [1.7.10](doc/release-notes-v1.7.10.md)).
+of each version are described in `doc/release-notes-v<version>.md` (latest: [1.7.11](doc/release-notes-v1.7.11.md)).
 
 ## Why this project?
 
@@ -27,7 +27,7 @@ Building requires a JDK 25 (Gradle toolchain; Gradle downloads it when the machi
 ./gradlew build
 ```
 
-The JAR file will be generated in `build/libs/JEmuleServer-1.7.10.jar`.
+The JAR file will be generated in `build/libs/JEmuleServer-1.7.11.jar`.
 
 The admin web panel is a [Next.js](https://nextjs.org/) app in `admin-ui/` (TypeScript, React), exported as static
 files and packaged in the JAR under `admin-ui/`. Node.js is not needed on the machine: the Gradle build downloads a
@@ -87,7 +87,7 @@ Once the project is compiled, you can start the server with the following comman
 client thread blocked in a `synchronized` block holds its carrier thread, which on one CPU stalls every client):
 
 ```bash
-java -XX:MaxRAMPercentage=75 -XX:ThreadPriorityPolicy=1 --add-modules=jdk.httpserver -jar build/libs/JEmuleServer-1.7.10.jar [config_file] [port]
+java -XX:MaxRAMPercentage=75 -XX:ThreadPriorityPolicy=1 --add-modules=jdk.httpserver -jar build/libs/JEmuleServer-1.7.11.jar [config_file] [port]
 ```
 
 - `-XX:ThreadPriorityPolicy=1`: on Linux, the JVM ignores thread priorities without it. The server runs its threads
@@ -630,6 +630,9 @@ The server therefore needs to open outgoing TCP connections to the clients.
 The sessions of a relay (see [Relay server](#relay-server)) get a LowID without this test, as nothing listens on the
 port they announce: those logging in under the relay's name from an address of `relayClients`. Any other client is
 tested, from the same address too.
+
+These sessions are not held to `floodMaxRequestsPerSecond` either: a relay sends the requests of all its clients from one
+address. Any other client is, from the same address too.
 
 A LowID source is of use to a HighID, which asks the server to call it back, but not to a LowID: eMule and aMule drop
 LowID sources while they are LowID (`CPartFile::CanAddSource()`) and cannot have a client of the same server called
