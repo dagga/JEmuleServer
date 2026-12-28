@@ -56,16 +56,26 @@ public record Packet(byte protocol, byte opcode, byte[] data) {
     /** Fixed size of the packet header (1 byte protocol + 4 bytes length + 1 byte opcode). */
     public static final int HEADER_SIZE = 6;
 
+    /** The stream ended between two packets: the peer closed its connection cleanly. */
+    public static final class ConnectionClosedException extends EOFException {
+        ConnectionClosedException() {
+            super("Connection closed");
+        }
+    }
+
     /**
      * Reads a packet from an input stream.
      *
      * @param in            The input stream to read from.
      * @param maxPacketSize The maximum allowed packet length to prevent DoS.
      * @return A new {@link Packet} instance.
+     * @throws ConnectionClosedException If the stream ends before the first byte of the packet.
+     * @throws EOFException If the stream ends in the middle of the packet.
      * @throws IOException If a network error occurs or packet is malformed.
      */
     public static Packet read(InputStream in, int maxPacketSize) throws IOException {
         byte[] header = in.readNBytes(HEADER_SIZE);
+        if (header.length == 0) throw new ConnectionClosedException();
         if (header.length < HEADER_SIZE) {
             if (log.isDebugEnabled()) {
                 log.debug("Incomplete header received: {} bytes. Raw: {}", header.length, HandlerUtils.bytesToHex(header));

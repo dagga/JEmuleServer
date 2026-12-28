@@ -164,13 +164,15 @@ public class ClientHandler implements Runnable, ClientContext {
                         continue;
                     }
                     throw e; // Real keep-alive timeout
-                } catch (EOFException e) {
-                    // Log EOF with more context so we can diagnose client-side SafeIO::EOF reports
-                    String remoteAddr2 = maskIp(socket.getRemoteSocketAddress().toString());
-                    log.warn("EOF from client {}: {}", remoteAddr2, e.getMessage());
-                    break;
                 }
             }
+        } catch (Packet.ConnectionClosedException e) {
+            // The normal end of a session, or a connection opened and closed (port scan): cleanup() logs it at INFO
+            log.debug(state != null ? "Client disconnected: {}" : "Connection closed before login: {}",
+                    maskIp(socket.getRemoteSocketAddress().toString()));
+        } catch (EOFException e) {
+            // Log EOF with more context so we can diagnose client-side SafeIO::EOF reports
+            log.warn("EOF from client {}: {}", maskIp(socket.getRemoteSocketAddress().toString()), e.getMessage());
         } catch (IOException e) {
             log.error("IO Error: {}", e.getMessage());
         } finally {
