@@ -253,7 +253,10 @@ public class PublishHandler {
         } else {
             context.getState().partialHashes().remove(hash);
         }
-        FileMetadata meta = new FileMetadata(hash, name, size, type, tags);
+        // The client is one source: a count it would claim is not a report of a network
+        List<Tag> own = tags.stream().filter(t -> !Tag.NAME_SOURCES.equals(t.name())
+                && !Tag.NAME_COMPLETE_SOURCES.equals(t.name())).toList();
+        FileMetadata meta = new FileMetadata(hash, name, size, type, own);
         meta.sources().put(org.jemule.core.FileIndex.sourceKey(context.getState()), context.getState());
         context.getFileIndex().addFile(meta, context.getState().offerFilesSession() != null ? FileSource.CLIENT_PUSH_V1 : FileSource.CLIENT_PUSH);
         if (context.getState().publishedHashes().add(hash)) {

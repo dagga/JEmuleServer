@@ -148,4 +148,16 @@ class PublishValidationTest {
         assertEquals(1000, index.fileCount());
         assertEquals(1, index.getSources(String.format("%032x", 7), null, 10).size());
     }
+
+    @Test
+    void aClientIsOneSourceWhateverItClaims() throws Exception {
+        byte[] hash = EmuleTestSupport.hash("00112233445566778899aabbccddeeff");
+        new org.jemule.network.handler.PublishHandler().handlePublish(handler, org.jemule.protocol.OpCode.OFFER_FILES,
+                EmuleTestSupport.offerFiles(EmuleTestSupport.offeredFile(hash, 0, 0, new EmuleTestSupport.NewTags()
+                        .str(0x01, "concert.avi").num(0x02, 700).num(0x15, 5_000).num(0x30, 5_000))),
+                new java.io.ByteArrayOutputStream());
+        org.jemule.core.FileMetadata found = index.search("concert", 10).getFirst();
+        assertEquals(1, found.sourceCount());
+        assertEquals(1, found.completeSourceCount());
+    }
 }

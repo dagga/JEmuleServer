@@ -1,7 +1,9 @@
 package org.jemule.network;
 
 import org.jemule.config.ServerConfig;
+import org.jemule.core.ClientState;
 import org.jemule.core.FileIndex;
+import org.jemule.protocol.Tag;
 import org.jemule.core.FileMetadata;
 import org.jemule.network.handler.FoundSource;
 import org.junit.jupiter.api.Test;
@@ -26,6 +28,8 @@ class ServerRelayTest {
 
     /** A relay server answering with {@code pages} pages of 300 files, then sources. */
     private static final class FakeRelay {
+        /** The answer to every search; null: {@link #page}. */
+        volatile byte[] answer;
         final List<String> requests = new CopyOnWriteArrayList<>();
         final AtomicInteger logins = new AtomicInteger();
         final AtomicLong clock = new AtomicLong(1_000_000L);
@@ -100,6 +104,7 @@ class ServerRelayTest {
 
         /** Page {@code n}: 300 distinct files, with the "more" flag while pages remain. */
         byte[] page(int n) {
+            if (answer != null) return answer;
             byte[] page = ServerIndexUpdaterTest.searchResult(300, 5, "page" + n);
             page[page.length - 1] = (byte) (n < pages ? 1 : 0);
             return page;
@@ -107,7 +112,11 @@ class ServerRelayTest {
     }
 
     private static ServerRelay relay(FakeRelay fake, String server) {
-        return new ServerRelay(() -> server, new FileIndex(null), null,
+        return relay(fake, server, new FileIndex(null));
+    }
+
+    private static ServerRelay relay(FakeRelay fake, String server, FileIndex index) {
+        return new ServerRelay(() -> server, index, null,
                 (endpoint, hash) -> fake.open(), fake.clock::get);
     }
 
@@ -331,5 +340,49 @@ class ServerRelayTest {
         assertEquals("", ServerConfig.DEFAULT.relayServer());
         props.setProperty("relayServer", "main.example.net");
         assertThrows(IllegalArgumentException.class, () -> ServerConfig.fromProperties(props));
+    }
+
+    /** An OP_SEARCHRESULT entry: file {@code i} with these source and complete source counts. */
+    private static void result(java.nio.ByteBuffer out, int i, int sources, int complete) {
+        out.put(org.jemule.network.handler.HandlerUtils.hashToBytes(String.format("%032X", i))).putInt(0).putShort((short) 0);
+        Tag.writeList(out, List.of(new Tag(Tag.TYPE_STRING, Tag.NAME_FILENAME, "concert " + i + ".avi"),
+                new Tag(Tag.TYPE_INTEGER, Tag.NAME_FILESIZE, 1_000), new Tag(Tag.TYPE_INTEGER, Tag.NAME_SOURCES, sources),
+                new Tag(Tag.TYPE_INTEGER, Tag.NAME_COMPLETE_SOURCES, complete)));
+    }
+
+    @Test
+    void theHigherOfTheRelayServersCountAndOfTheClientsHereIsShown() throws Exception {
+        FileIndex index = new FileIndex(null);
+        RelayFeed feed = new RelayFeed(() -> true, () -> null, () -> "");
+        index.setRelayFeed(feed);
+        for (int c = 1; c <= 3; c++) {
+            ClientState client = new ClientState(java.net.InetAddress.getByName("192.0.2." + c), 4662, c, 0,
+                    new java.util.concurrent.atomic.AtomicLong());
+            client.setListenPort(4662);
+            for (int file = 1; file <= 3; file++) {
+                String hash = String.format("%032X", file);
+                if (c == 3) client.partialHashes().add(hash);
+                FileMetadata published = new FileMetadata(hash, "concert " + file + ".avi", 1_000, "Video");
+                published.sources().put(FileIndex.sourceKey(client), client);
+                index.addFile(published, org.jemule.core.FileSource.CLIENT_PUSH);
+            }
+        }
+        java.nio.ByteBuffer page = java.nio.ByteBuffer.allocate(4096).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(5);
+        result(page, 1, 1, 0);
+        result(page, 2, 9, 7);
+        result(page, 3, 0, 0);
+        result(page, 4, 6, 5);
+        result(page, 5, 0, 0);
+        page.put((byte) 0);
+        FakeRelay fake = new FakeRelay();
+        fake.answer = java.util.Arrays.copyOf(page.array(), page.position());
+        try (ServerRelay relay = relay(fake, "192.0.2.1:4661", index)) {
+            List<String> shown = relay.forkSearch(tree(), 1).get(5, TimeUnit.SECONDS).stream()
+                    .map(f -> f.name() + " " + f.sourceCount() + "/" + f.completeSourceCount()).toList();
+            assertEquals(List.of("concert 1.avi 3/2", // the clients here
+                    "concert 2.avi 9/7",              // the relay server's
+                    "concert 3.avi 3/2",              // no source there
+                    "concert 4.avi 6/5"), shown, "concert 5.avi has no source anywhere");
+        }
     }
 }

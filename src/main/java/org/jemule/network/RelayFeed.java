@@ -74,6 +74,7 @@ public final class RelayFeed implements FileIndex.RelayFeed, AutoCloseable {
     static final long FLUSH_MILLIS = 2_000;
     /** Time without a post after a failed one. */
     static final long RETRY_AFTER = 30_000;
+    private static final long DAY_MILLIS = 86_400_000;
     /** Slots of the cache of the files already queued (lossy: two files may share a slot). */
     static final int RECENT_SLOTS = 1 << 19;
     /** Integer tag with the code of the channel that found the file ({@link #originCode}). */
@@ -99,9 +100,14 @@ public final class RelayFeed implements FileIndex.RelayFeed, AutoCloseable {
     private final int capacity;
     private final Object lock = new Object();
     private final ArrayDeque<Queued> queue = new ArrayDeque<>();
-    /** Fingerprint and highest source count of the files queued lately: a file is sent again when its count rose. */
+    /**
+     * Fingerprint and highest source count of the files queued today: a file is sent again when its count rose, and once
+     * a day: the relay server learns the counts that went down, and gets back the files it refused, reset or purged.
+     */
     private final long[] recentKeys = new long[RECENT_SLOTS];
     private final int[] recentCounts = new int[RECENT_SLOTS];
+    /** The day (UTC) of {@link #recentKeys}. */
+    private long recentDay;
     private volatile boolean running = true;
     private volatile long retryAt;
     private volatile String lastError = "";
@@ -168,7 +174,7 @@ public final class RelayFeed implements FileIndex.RelayFeed, AutoCloseable {
         offer(file, FileSource.UNKNOWN);
     }
 
-    /** Queues a file found by {@code origin} for the relay server, unless it was queued lately with as many sources. */
+    /** Queues a file found by {@code origin} for the relay server, unless it was queued today with as many sources. */
     @Override
     public void offer(FileMetadata file, FileSource origin) {
         if (file == null || file.hash() == null || target.get() == null) return;
@@ -178,6 +184,11 @@ public final class RelayFeed implements FileIndex.RelayFeed, AutoCloseable {
         boolean wake;
         synchronized (lock) {
             offered++;
+            long day = Math.floorDiv(clock.getAsLong(), DAY_MILLIS);
+            if (day != recentDay) {
+                recentDay = day;
+                Arrays.fill(recentKeys, 0);
+            }
             if (recentKeys[slot] == key && recentCounts[slot] >= count) {
                 skipped++;
                 return;

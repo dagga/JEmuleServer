@@ -297,4 +297,18 @@ class SourceCountFreshnessTest {
         assertTrue(inDatabase(hash(1)));
         assertEquals(0, index.removeFilesWithHashPrefix(GATEWAY), "none left");
     }
+
+    @Test
+    void theCountOfARelaysClientsOnlyRaisesTheReportedOne() {
+        index.addFiles(List.of(reported(1, 50)), FileSource.RELAY_FEED);
+        today.incrementAndGet();
+        index.addFiles(List.of(reported(1, 1)), FileSource.RELAY_FEED, true);
+        assertEquals(50, indexed(1), "one client of the relay shares it: the network's count holds");
+        index.addFiles(List.of(reported(1, 20)), FileSource.RELAY_FEED);
+        assertEquals(20, indexed(1), "still the first report of the day");
+        index.addFiles(List.of(reported(1, 30)), FileSource.RELAY_FEED, true);
+        assertEquals(30, indexed(1));
+        index.addFiles(List.of(reported(2, 1)), FileSource.RELAY_FEED, true);
+        assertEquals(1, indexed(2), "a new file");
+    }
 }

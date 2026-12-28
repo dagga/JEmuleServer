@@ -579,7 +579,8 @@ words leaving the dictionary when no other file has them.
 ## Source counts
 
 The source count a search result shows (`FT_SOURCES`) is the higher of the clients of this server sharing the file
-now and of the count the other networks reported (Kad, other eD2K servers, the index update, the relay feed).
+now and of the count the other networks reported (Kad, other eD2K servers, the index update, the relay feed). A count
+claimed by the client publishing the file is ignored.
 
 - **Fresh, not a high-water mark.** The first report of a day replaces the count reported before, which may have gone
   down since; the next reports of the day, from other networks, only raise it. A file not reported again keeps its
@@ -831,7 +832,9 @@ With a relay server set:
   (added to its list when it accepts server lists from servers), without any "server full" message.
 - **Their searches are answered by the relay server's index**, played there through client sessions of this server
   (TCP, LowID, 4 at the same time), with the pages the "More" button brings: up to 900 results per search. The client
-  waits for them at most 8 seconds; later ones come with "More". Kad and the other servers are searched meanwhile, and
+  is shown the higher of the relay server's source count and of the clients of this server sharing the file, and the
+  same for the complete sources. The filters on these counts are the relay server's, on its own count. The client
+  waits for the results at most 8 seconds; later ones come with "More". Kad and the other servers are searched meanwhile, and
   their results follow. The files go through the child abuse filter, the banned names and the fake file detector.
 - **Their source requests**: the sources among this server's own clients first, then Kad's when they are few, then the
   relay server's HighID sources in a second `OP_FOUNDSOURCES` (its LowID sources are only reachable through its own
@@ -841,8 +844,9 @@ With a relay server set:
 - **Every file found here goes to the relay server**: the Kad results, the other servers' results, the index update
   and the clients' `OP_OFFERFILES` (the files, not their sources). They are posted by batches of 2,000 files every
   2 seconds at most to `http://<relay server>:<relayFeedPort>/api/relay/files`, gzip compressed, with
-  `Authorization: Bearer <relayToken>`. A file is sent again only when its source count rose. Each file carries its
-  real source count, 0 included, and the channel that found it. The relay server indexes them like search results,
+  `Authorization: Bearer <relayToken>`. A file is sent again once a day (UTC), or when its source count rose. Each file
+  carries its real source count, 0 included, and the channel that found it. The count of a file published by the
+  relay's clients only raises the one the relay server knows. The relay server indexes them like search results,
   after the child abuse filter and the fake file detector, and applies its own threshold for that channel: its
   `kadMinSourcesForIngest` to the Kad files, its `serverIndexUpdateMinSources` to the index update files, one source to
   the other servers' search results, none to the files the relay's clients published. The relay's own thresholds stay
