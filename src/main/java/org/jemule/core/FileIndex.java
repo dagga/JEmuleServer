@@ -913,7 +913,7 @@ public class FileIndex implements AutoCloseable {
         }
         ensureDictionaries(); // the relay mode ended: the words of the new files go to the whole dictionary
         Writes writes = new Writes(1);
-        FileMetadata stored = addFileInternal(meta, writes, source);
+        FileMetadata stored = addFileInternal(meta, writes, source, false);
         persist(writes);
         return stored;
     }
@@ -929,6 +929,14 @@ public class FileIndex implements AutoCloseable {
      * Adds a group of files to the index, recording their ingestion channel for the monitoring counters.
      */
     public List<FileMetadata> addFiles(Collection<FileMetadata> files, FileSource source) {
+        return addFiles(files, source, false);
+    }
+
+    /**
+     * As {@link #addFiles(Collection, FileSource)}; with {@code partialCount}, the source counts of the files are those
+     * of a few clients (the ones of a relay), not what a network saw: they only raise the count known.
+     */
+    public List<FileMetadata> addFiles(Collection<FileMetadata> files, FileSource source, boolean partialCount) {
         if (files == null || files.isEmpty()) return List.of();
         NameCleaner cleaner = nameCleaner;
         List<FileMetadata> cleaned = new ArrayList<>(files.size());
@@ -944,7 +952,7 @@ public class FileIndex implements AutoCloseable {
         List<FileMetadata> stored = new ArrayList<>(files.size());
         for (FileMetadata file : files) {
             if (file == null || file.hash() == null) continue;
-            FileMetadata added = addFileInternal(file, writes, source);
+            FileMetadata added = addFileInternal(file, writes, source, partialCount);
             if (added != null) stored.add(added);
         }
         persist(writes);
@@ -961,7 +969,7 @@ public class FileIndex implements AutoCloseable {
         }
     }
 
-    private FileMetadata addFileInternal(FileMetadata meta, Writes writes, FileSource source) {
+    private FileMetadata addFileInternal(FileMetadata meta, Writes writes, FileSource source, boolean partialCount) {
         // Checked before the lock: a full index refuses the new hashes of every channel at once
         boolean full = isFull();
         FileMetadata incoming = meta.indexed();
@@ -986,11 +994,12 @@ public class FileIndex implements AutoCloseable {
                 ConcurrentHashMap<String, ClientState> live = liveSources.get(id);
                 // The count reported by Kad, another server, the index update or the relay feed: the first report of
                 // the day replaces the one before, which may have gone down since; the next ones of the day come from
-                // other networks and only raise it. The online sources here are never part of it.
+                // other networks and only raise it. A partial count does not count as the report of the day. The
+                // online sources here are never part of it.
                 int reported = incoming.reportedSourceCount();
                 int known = existing == null ? 0 : reportedCount(id, existing, live);
                 if (reported < 0) remote = known;
-                else remote = countedToday.mark(id) ? reported : Math.max(known, reported);
+                else remote = !partialCount && countedToday.mark(id) ? reported : Math.max(known, reported);
                 remoteChanged = existing == null ? remote > 0 : remote != known;
                 if (existing == null || (live == null && !incoming.sources().isEmpty())) {
                     // unknown file, or a file without online source (e.g. loaded from the database) published by a
@@ -2179,6 +2188,11 @@ public class FileIndex implements AutoCloseable {
         if (sourceCount > 0) tags.add(new Tag(Tag.TYPE_INTEGER, Tag.NAME_SOURCES, (int) sourceCount));
         return FileMetadata.withoutSources(doc.get(HASH), doc.get(NAME), doc.getField(SIZE).numericValue().longValue(),
                 doc.get(TYPE), tags);
+    }
+
+    /** Relay mode: a file of the relay server with its online sources here, which that server does not know. */
+    public FileMetadata withOnlineSources(FileMetadata file) {
+        return withSources(file, liveSources.get(id(file.hash())));
     }
 
     /** A file found by a search, with its online sources when it has some. */

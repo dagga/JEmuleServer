@@ -121,6 +121,7 @@ final class RelayFeedReceiver {
         List<FileMetadata> decoded = ServerSearchBridge.decodeSearchResult(payload, true);
         if (decoded == null) return new Answer(400, Map.of("error", "Malformed file list"));
         List<FileMetadata> kept = new ArrayList<>(decoded.size());
+        List<FileMetadata> published = new ArrayList<>(); // by the relay's clients: the count is theirs only
         for (FileMetadata received : decoded) {
             Tag originTag = originTag(received);
             if (originTag == null) withoutOrigin.incrementAndGet();
@@ -132,19 +133,23 @@ final class RelayFeedReceiver {
             } else if (file.sourceCount() < minSources.applyAsInt(origin)) {
                 belowThreshold.incrementAndGet();
             } else {
-                kept.add(file);
+                (origin == FileSource.CLIENT_PUSH || origin == FileSource.CLIENT_PUSH_V1 ? published : kept).add(file);
             }
         }
-        if (!kept.isEmpty() && !ingestion.offer(() -> fileIndex.addFiles(kept, FileSource.RELAY_FEED))) {
+        int accepted = kept.size() + published.size();
+        if (accepted > 0 && !ingestion.offer(() -> {
+            fileIndex.addFiles(kept, FileSource.RELAY_FEED);
+            fileIndex.addFiles(published, FileSource.RELAY_FEED, true);
+        })) {
             // The relay server keeps the batch and posts it again later
             busy.incrementAndGet();
             return new Answer(503, Map.of("error", "Ingestion queue full"));
         }
         batches.incrementAndGet();
-        files.addAndGet(kept.size());
+        files.addAndGet(accepted);
         lastFrom = from.getHostAddress();
         lastAt = System.currentTimeMillis();
-        return new Answer(200, Map.of("received", decoded.size(), "accepted", kept.size()));
+        return new Answer(200, Map.of("received", decoded.size(), "accepted", accepted));
     }
 
     /**

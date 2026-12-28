@@ -366,8 +366,15 @@ public final class ServerRelay implements AutoCloseable {
         ServerUpdateSession.Answer answer = session.search(searchTree);
         for (int page = 1; ; page++) {
             pages.incrementAndGet();
-            List<FileMetadata> decoded = ServerSearchBridge.decodeSearchResult(answer.payload());
-            if (decoded != null) decoded.forEach(file -> files.putIfAbsent(file.hash().toUpperCase(Locale.ROOT), file));
+            List<FileMetadata> decoded = ServerSearchBridge.decodeSearchResult(answer.payload(), true);
+            if (decoded != null) {
+                for (FileMetadata file : decoded) {
+                    // The relay server does not know how many clients share it here: the higher count is shown. Not the
+                    // sum, as it counts some of them already. A file without a source on either side is left out.
+                    FileMetadata shared = fileIndex.withOnlineSources(file);
+                    if (shared.sourceCount() > 0) files.putIfAbsent(shared.hash().toUpperCase(Locale.ROOT), shared);
+                }
+            }
             if (page >= maxPages || decoded == null || !ServerSearchBridge.moreAvailable(answer.payload())) break;
             answer = session.more();
         }

@@ -474,4 +474,34 @@ class RelayFeedTest {
         assertTrue(index.contains(hash(1)));
         assertEquals(1L, receiver.stats().get("withoutOrigin"));
     }
+
+    @Test
+    void aFileIsSentAgainOnceADay() {
+        Fake fake = new Fake();
+        try (RelayFeed feed = fake.feed(RelayFeed.CAPACITY)) {
+            feed.offer(file(hash(1), "concert.avi", 50));
+            feed.offer(file(hash(1), "concert.avi", 5));
+            assertEquals(1, feed.queued());
+            fake.clock.addAndGet(24 * 3_600_000L);
+            feed.offer(file(hash(1), "concert.avi", 5));
+            feed.offer(file(hash(1), "concert.avi", 5));
+            assertEquals(2, feed.queued(), "the lower count of the next day, once");
+        }
+    }
+
+    @Test
+    void theCountOfAPublishedFileIsNotTheReportOfTheDay() throws Exception {
+        FileIndex index = new FileIndex(null);
+        ServerConfig config = thresholds();
+        RelayFeedReceiver receiver = new RelayFeedReceiver(() -> new RelayFeedConfig(8080, TOKEN, "127.0.0.1"),
+                origin -> RelayFeedReceiver.minSources(config, origin), index, null, IngestionExecutor.direct());
+        for (RelayFeed.Queued queued : List.of(new RelayFeed.Queued(file(hash(1), "concert.avi", 9), FileSource.CLIENT_PUSH),
+                new RelayFeed.Queued(file(hash(1), "concert.avi", 4), FileSource.KAD_SEARCH),
+                new RelayFeed.Queued(file(hash(1), "concert.avi", 1), FileSource.CLIENT_PUSH_V1))) {
+            RelayFeedReceiver.Answer answer = receiver.receive(InetAddress.getLoopbackAddress(), "Bearer " + TOKEN,
+                    new ByteArrayInputStream(RelayFeed.gzip(RelayFeed.encode(List.of(queued)))));
+            assertEquals(1, ((java.util.Map<?, ?>) answer.body()).get("accepted"));
+        }
+        assertEquals(4, index.search("concert", 10).getFirst().sourceCount(), "Kad's count");
+    }
 }

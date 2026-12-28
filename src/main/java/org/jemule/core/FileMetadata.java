@@ -141,11 +141,20 @@ public record FileMetadata(
         return true;
     }
 
-    /** Number of sources sharing the complete file (FT_COMPLETE_SOURCES). */
+    /**
+     * Number of sources sharing the complete file: the higher of the online ones here and of the count another server
+     * gave (its FT_COMPLETE_SOURCES tag, which the index does not keep).
+     */
     public int completeSourceCount() {
         int n = 0;
         for (ClientState s : sources.values()) {
             if (!s.partialHashes().contains(hash)) n++;
+        }
+        if (tags == null || tags instanceof CompactTags compact && compact.retainedTags.length == 0) return n;
+        for (Tag tag : tags) {
+            if (Tag.NAME_COMPLETE_SOURCES.equals(tag.name()) && tag.isInt()) {
+                return Math.max(n, (int) Math.min(tag.unsignedValue(), Integer.MAX_VALUE));
+            }
         }
         return n;
     }
