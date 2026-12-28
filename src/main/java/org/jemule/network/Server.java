@@ -2037,6 +2037,8 @@ public class Server {
         if (kadNode != null) {
             kadNode.close();
         }
+        // The clients leave together: the index takes their sources out in one pass when it closes
+        fileIndex.prepareClose();
         clientSockets.forEach(socket -> {
             try {
                 socket.close();
@@ -2047,14 +2049,11 @@ public class Server {
         executor.shutdown();
         try {
             if (!executor.awaitTermination(30, TimeUnit.SECONDS)) {
-                log.warn("Client handlers did not stop in time; interrupting remaining tasks");
-                executor.shutdownNow();
-                if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
-                    log.error("Some client handlers remain active while shutting down");
-                }
+                // Interrupted only once the index is closed: an interrupt inside a write of the index could leave it
+                // unclosed, for the next start to rebuild it from the database before opening the ports (#167)
+                log.warn("Client handlers did not stop in time: the index and the database close without them");
             }
         } catch (InterruptedException e) {
-            executor.shutdownNow();
             Thread.currentThread().interrupt();
         }
         // The searches end before the index closes
@@ -2068,6 +2067,7 @@ public class Server {
         // In relay mode they went to the feed, which posts what it can before stopping
         relayFeed.close();
         fileIndex.close();
+        executor.shutdownNow();
         if (db != null) {
             try {
                 db.close();
