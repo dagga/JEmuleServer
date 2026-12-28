@@ -38,6 +38,7 @@ import java.nio.ByteOrder;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -65,6 +66,10 @@ public final class RelayFeed implements FileIndex.RelayFeed, AutoCloseable {
     static final int CAPACITY = 200_000;
     /** Files per post. */
     static final int BATCH = 2_000;
+    /** Largest file of a post: a full batch stays under {@link RelayFeedReceiver#MAX_FILES_BYTES}. */
+    static final int MAX_FILE_BYTES = 16 * 1024;
+    /** Longest value of a media tag posted (characters of a text, bytes otherwise); the file goes without the others. */
+    static final int MAX_TAG_LENGTH = 512;
     /** Longest time a file waits for a batch to fill. */
     static final long FLUSH_MILLIS = 2_000;
     /** Time without a post after a failed one. */
@@ -245,6 +250,17 @@ public final class RelayFeed implements FileIndex.RelayFeed, AutoCloseable {
                 return batch.size() == BATCH ? Flush.MORE : Flush.SENT;
             }
             error = "HTTP " + status;
+            if (status == 400 || status == 413) {
+                // Malformed or too large for the relay server: the same bytes would be refused again, and nothing
+                // else would leave the queue
+                log.warn("Relay feed: {} cannot read a batch of {} files ({}), dropped", uri, batch.size(), error);
+                lastError = error;
+                synchronized (lock) {
+                    failures++;
+                    dropped += batch.size();
+                }
+                return Flush.FAILED;
+            }
         } catch (IOException e) {
             error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
         }
@@ -271,20 +287,42 @@ public final class RelayFeed implements FileIndex.RelayFeed, AutoCloseable {
         }
     }
 
-    /** {@code <count 4>(<hash 16><ID 4><port 2><tags>)[count]}. */
+    /**
+     * {@code <count 4>(<hash 16><ID 4><port 2><tags>)[count]}, without the files the relay server could not read: one of
+     * them would have the whole batch refused.
+     */
     static byte[] encode(List<Queued> files) {
-        ByteArrayOutputStream out = new ByteArrayOutputStream(files.size() * 96);
-        out.writeBytes(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(files.size()).array());
-        ByteBuffer item = ByteBuffer.allocate(64 * 1024).order(ByteOrder.LITTLE_ENDIAN);
+        ByteArrayOutputStream out = new ByteArrayOutputStream(4 + files.size() * 96);
+        out.writeBytes(new byte[4]);
+        int count = 0;
+        ByteBuffer item = ByteBuffer.allocate(MAX_FILE_BYTES).order(ByteOrder.LITTLE_ENDIAN);
         for (Queued queued : files) {
+            if (!write(item, queued)) {
+                log.debug("Relay feed: file {} left out, its tags cannot be sent", queued.file().hash());
+                continue;
+            }
+            out.write(item.array(), 4, item.position() - 4);
+            count++;
+        }
+        byte[] body = out.toByteArray();
+        ByteBuffer.wrap(body).order(ByteOrder.LITTLE_ENDIAN).putInt(count);
+        return body;
+    }
+
+    /** Writes a list of this file alone; false when it is too large or the relay server would not read it back. */
+    private static boolean write(ByteBuffer item, Queued queued) {
+        try {
             item.clear();
+            item.putInt(1);
             item.put(HandlerUtils.hashToBytes(queued.file().hash()));
             item.putInt(0);
             item.putShort((short) 0);
             Tag.writeList(item, tags(queued.file(), queued.origin()));
-            out.write(item.array(), 0, item.position());
+        } catch (RuntimeException e) {
+            return false;
         }
-        return out.toByteArray();
+        List<FileMetadata> read = ServerSearchBridge.decodeSearchResult(Arrays.copyOf(item.array(), item.position()), true);
+        return read != null && read.size() == 1;
     }
 
     /**
@@ -325,7 +363,7 @@ public final class RelayFeed implements FileIndex.RelayFeed, AutoCloseable {
         FileMetadata indexed = file.indexed();
         if (indexed.tags() != null) {
             for (Tag tag : indexed.tags()) {
-                if (!Tag.NAME_SOURCES.equals(tag.name()) && !ORIGIN_TAG.equals(tag.name())) tags.add(tag);
+                if (!Tag.NAME_SOURCES.equals(tag.name()) && !ORIGIN_TAG.equals(tag.name()) && !oversized(tag)) tags.add(tag);
             }
         }
         // The real count, 0 included: the relay server decides what it keeps
@@ -334,6 +372,14 @@ public final class RelayFeed implements FileIndex.RelayFeed, AutoCloseable {
         if (complete > 0) tags.add(new Tag(Tag.TYPE_INTEGER, Tag.NAME_COMPLETE_SOURCES, complete));
         tags.add(new Tag(Tag.TYPE_INTEGER, ORIGIN_TAG, originCode(origin)));
         return tags;
+    }
+
+    private static boolean oversized(Tag tag) {
+        return switch (tag.value()) {
+            case String text -> text.length() > MAX_TAG_LENGTH;
+            case byte[] bytes -> bytes.length > MAX_TAG_LENGTH;
+            default -> false;
+        };
     }
 
     static byte[] gzip(byte[] data) {

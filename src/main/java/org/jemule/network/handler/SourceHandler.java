@@ -175,9 +175,11 @@ public class SourceHandler {
     /**
      * OP_CALLBACKREQUEST <code>&lt;ID 4&gt;</code> (CUpDownClient::TryToConnect): a client wants to reach a LowID client of
      * this server. The target receives OP_CALLBACKREQUESTED <code>&lt;IP 4&gt;&lt;port 2&gt;&lt;cryptOptions 1&gt;&lt;userhash 16&gt;</code>
-     * describing the requester, and connects to it. When both clients have a LowID, the requester also receives
-     * the target's endpoint so both clients can initiate TCP connections for NAT hole punching. If the target is
-     * not connected the requester gets OP_CALLBACK_FAIL (CServerSocket::ProcessPacket).
+     * describing the requester, and connects to it. If the target is not connected the requester gets OP_CALLBACK_FAIL
+     * (CServerSocket::ProcessPacket).
+     * <p>
+     * The requester is told nothing of the target, a LowID included: LowIDs are easy to guess, and the target did not
+     * agree to it. Two LowIDs reach each other by the NAT traversal both opted in to ({@code NatCallbackService}).
      */
     public void handleCallback(ClientContext context, byte[] data, OutputStream out) throws IOException {
         if (data == null || data.length < 4) {
@@ -197,15 +199,6 @@ public class SourceHandler {
 
         context.getRegistry().sendTo(targetId, callbackRequested(requester));
         log.debug("Relayed callback request from {} to LowID {}", requester.clientId(), targetId);
-
-        if (!requester.isHighId() && !target.isHighId()) {
-            long targetIp = ClientState.ipToLong(target.address());
-            if (targetIp != 0 && target.listenPort() > 0) {
-                callbackRequested(target).write(out, requester.isZlibSupported());
-                log.debug("Sent reciprocal callback from LowID {} to LowID {} for TCP hole punching",
-                        requester.clientId(), target.clientId());
-            }
-        }
 
         if (context.getEventManager() != null) {
             context.getEventManager().broadcast(new ClientEvent("CALLBACK_RELAY",

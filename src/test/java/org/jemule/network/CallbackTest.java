@@ -6,7 +6,6 @@ import org.jemule.core.ClientRegistry;
 import org.jemule.core.ClientState;
 import org.jemule.core.FileIndex;
 import org.jemule.core.event.EventManager;
-import org.jemule.protocol.OpCode;
 import org.jemule.security.FakeFileDetector;
 import org.jemule.security.FloodProtector;
 import org.junit.jupiter.api.BeforeEach;
@@ -118,20 +117,11 @@ class CallbackTest {
         payload.get(hash);
         assertArrayEquals(state1.userHash(), hash);
 
-        Packet reciprocal = Packet.read(new java.io.ByteArrayInputStream(out.toByteArray()), 1024);
-        assertEquals(OpCode.CALLBACK_REQUESTED.value, reciprocal.opcode(),
-                "LowID requester should receive the target endpoint to initiate a simultaneous connection");
-        ByteBuffer reciprocalPayload = ByteBuffer.wrap(reciprocal.data()).order(ByteOrder.LITTLE_ENDIAN);
-        assertEquals((int) ClientState.ipToLong(state2.address()), reciprocalPayload.getInt());
-        assertEquals(4663, Short.toUnsignedInt(reciprocalPayload.getShort()), "target's listen port");
-        assertEquals(0x01, reciprocalPayload.get(), "target crypt layer support");
-        byte[] targetHash = new byte[16];
-        reciprocalPayload.get(targetHash);
-        assertArrayEquals(state2.userHash(), targetHash);
+        assertEquals(0, out.size(), "a LowID learns nothing of the LowID it names: no IP, port nor user hash");
     }
 
     @Test
-    void highIdRequesterKeepsTheOneWayCallbackBehavior() throws Exception {
+    void aHighIdRequesterLearnsNothingOfTheTarget() throws Exception {
         state1.setClientId(0x01020304L);
         state1.setListenPort(4662);
         state2.setListenPort(4663);
@@ -141,8 +131,8 @@ class CallbackTest {
                 ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(222).array(), out);
 
         assertNotNull(receivedPacket2.get(), "LowID target should still receive the callback");
-        assertNull(receivedPacket1.get(), "HighID requester should not receive a reciprocal callback");
-        assertEquals(0, out.size(), "HighID requester should not receive a reciprocal callback");
+        assertNull(receivedPacket1.get(), "nothing of the target");
+        assertEquals(0, out.size(), "nothing of the target");
     }
 
     @Test

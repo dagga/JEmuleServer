@@ -66,6 +66,7 @@ class RelayFeedTest {
     /** A feed posting to a fake transport that records the files and answers {@code status}. */
     private static final class Fake {
         final List<List<FileMetadata>> posts = new CopyOnWriteArrayList<>();
+        final List<byte[]> bodies = new CopyOnWriteArrayList<>();
         final AtomicInteger status = new AtomicInteger(200);
         final AtomicLong clock = new AtomicLong(1_000_000L);
         final AtomicReference<URI> target = new AtomicReference<>(TARGET);
@@ -74,7 +75,8 @@ class RelayFeedTest {
             return new RelayFeed(() -> true, target::get, () -> TOKEN, (uri, token, body) -> {
                 assertEquals(TOKEN, token);
                 byte[] plain = new java.util.zip.GZIPInputStream(new ByteArrayInputStream(body)).readAllBytes();
-                posts.add(ServerSearchBridge.decodeSearchResult(plain));
+                bodies.add(plain);
+                posts.add(java.util.Objects.requireNonNullElse(ServerSearchBridge.decodeSearchResult(plain), List.of()));
                 return status.get();
             }, clock::get, capacity);
         }
@@ -130,6 +132,44 @@ class RelayFeedTest {
         }
         assertEquals(List.of("first.avi", "second.avi"), fake.posts.getLast().stream().map(FileMetadata::name).toList(),
                 "the refused files first");
+    }
+
+    @Test
+    void aFileWithTooManyOrOversizedTagsLeavesTheOthersOfItsBatch() {
+        List<Tag> many = new java.util.ArrayList<>();
+        for (int i = 0; i < 130; i++) many.add(new Tag(Tag.TYPE_INTEGER, "\u00D4", i));
+        List<Tag> large = new java.util.ArrayList<>();
+        for (int id = 0xD0; id < 0xD3; id++) large.add(new Tag(Tag.TYPE_STRING, String.valueOf((char) id), "x".repeat(30_000)));
+        Fake fake = new Fake();
+        try (RelayFeed feed = fake.feed(RelayFeed.CAPACITY)) {
+            feed.offer(new FileMetadata(hash(1), "many.avi", 700_000_000L, "Video", many));
+            feed.offer(new FileMetadata(hash(2), "large.avi", 700_000_000L, "Video", large));
+            feed.offer(new FileMetadata(hash(3), "type.avi", 700_000_000L, "x".repeat(70_000)));
+            feed.offer(file(hash(4), "concert.avi", 7));
+            assertEquals(RelayFeed.Flush.SENT, feed.flushOnce());
+        }
+        List<FileMetadata> posted = ServerSearchBridge.decodeSearchResult(fake.bodies.getFirst(), true);
+        assertEquals(List.of("many.avi", "large.avi", "concert.avi"), posted.stream().map(FileMetadata::name).toList(),
+                "only the file that cannot be written is left out");
+    }
+
+    @Test
+    void aBatchTheRelayServerCannotReadIsNotPostedAgain() {
+        for (int status : new int[]{400, 413}) {
+            Fake fake = new Fake();
+            fake.status.set(status);
+            try (RelayFeed feed = fake.feed(RelayFeed.CAPACITY)) {
+                feed.offer(file(hash(1), "first.avi", 5));
+                assertEquals(RelayFeed.Flush.FAILED, feed.flushOnce());
+                assertEquals(0, feed.queued(), "HTTP " + status + ": the same bytes would be refused again");
+                assertEquals(1L, feed.stats().get("dropped"));
+                fake.status.set(200);
+                fake.clock.addAndGet(RelayFeed.RETRY_AFTER);
+                feed.offer(file(hash(2), "second.avi", 5));
+                assertEquals(RelayFeed.Flush.SENT, feed.flushOnce());
+            }
+            assertEquals(List.of("second.avi"), fake.posts.getLast().stream().map(FileMetadata::name).toList());
+        }
     }
 
     @Test
