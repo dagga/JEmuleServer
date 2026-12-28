@@ -9,7 +9,7 @@ plugins {
 }
 
 group = "org.jemule"
-version = "1.7.9"
+version = "1.7.10"
 
 configure<JavaPluginExtension> {
     toolchain {
