@@ -166,6 +166,14 @@ public class LoginHandler {
     }
 
     /**
+     * Whether the login is a session of a relay server of this one: the relay's name, which any client can claim, from
+     * an address of {@code relayClients}, which ordinary clients may share.
+     */
+    private static boolean isRelaySession(ClientContext context, ClientState state) {
+        return org.jemule.network.ServerRelay.CLIENT_NAME.equals(state.nickname()) && context.isFromRelayClient();
+    }
+
+    /**
      * OFFERFILES v1 (doc/offerfiles-v1.md): only a client that asked for it at login, on a server where it is enabled,
      * gets the terms in OP_SERVERIDENT and is held to them for the whole connection. Every other client publishes as on
      * a legacy server.
@@ -208,9 +216,15 @@ public class LoginHandler {
     /**
      * Chooses the client's ID like eD2K servers do: its IP (HighID) if it accepts incoming connections on
      * the TCP port announced in the login (the answer must carry its user hash), a LowID (&lt; 2^24) of the given
-     * parity otherwise. An IP whose ID would be below 2^24 (x.y.z.0) or that is not IPv4 can only get a LowID.
+     * parity otherwise. An IP whose ID would be below 2^24 (x.y.z.0) or that is not IPv4 can only get a LowID. So does
+     * a relay's session, without any test: nothing listens on the port it announces.
      */
     static long assignClientId(ClientContext context, ClientState state, ClientRegistry.LowIdParity parity) {
+        if (isRelaySession(context, state)) {
+            long lowId = context.getRegistry().allocateLowId(parity);
+            log.debug("Relay session from {}: HighID test skipped, LowID {}", state.address().getHostAddress(), lowId);
+            return lowId;
+        }
         long ipId = ClientState.ipToLong(state.address());
         if (ipId > 0x00FFFFFFL && state.listenPort() > 0) {
             Server server = context.getServer();
