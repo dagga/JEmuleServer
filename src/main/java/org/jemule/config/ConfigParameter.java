@@ -46,7 +46,7 @@ public enum ConfigParameter {
     INDEX_REFRESH_SECONDS("indexRefreshSeconds", Type.INTEGER, Scope.HOT, 1, ServerConfig.MAX_INDEX_REFRESH_SECONDS,
             "Seconds between two refreshes of the file index: new files and source counts reach the searches at most that late"),
     FLOOD_MAX_REQUESTS_PER_SECOND("floodMaxRequestsPerSecond", Type.INTEGER, Scope.HOT, 1, 1_000_000,
-            "Flood protection: requests per second allowed per IP"),
+            "Flood protection: requests per second allowed per IP, except for the relays of relayClients"),
     MAX_USERS("maxUsers", Type.INTEGER, Scope.HOT, 1, 1_000_000_000, "Maximum concurrent users"),
     MAX_FILES("maxFiles", Type.INTEGER, Scope.HOT, 1, 2_000_000_000, "Maximum indexed files"),
     MAX_FILES_PER_USER("maxFilesPerUser", Type.INTEGER, Scope.HOT, 1, 10_000_000,

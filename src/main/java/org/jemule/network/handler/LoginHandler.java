@@ -166,10 +166,10 @@ public class LoginHandler {
     }
 
     /**
-     * Whether the login is a session of a relay server of this one: the relay's name, which any client can claim, from
+     * Whether the client is a session of a relay server of this one: the relay's name, which any client can claim, from
      * an address of {@code relayClients}, which ordinary clients may share.
      */
-    private static boolean isRelaySession(ClientContext context, ClientState state) {
+    public static boolean isRelaySession(ClientContext context, ClientState state) {
         return org.jemule.network.ServerRelay.CLIENT_NAME.equals(state.nickname()) && context.isFromRelayClient();
     }
 
