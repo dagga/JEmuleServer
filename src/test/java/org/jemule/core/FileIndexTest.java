@@ -375,4 +375,97 @@ class FileIndexTest {
             assertEquals(List.of(), index.search("linux", 0));
         }
     }
+
+    /** #167: an interrupted client thread closed Lucene's lock file, and the next start rebuilt the whole index. */
+    @Test
+    void anInterruptedWriterDoesNotLoseTheIndexOnDisk(@TempDir Path dir) throws Exception {
+        try (DatabaseManager db = new DatabaseManager(dir.resolve("db").toString())) {
+            FileIndex index = new FileIndex(db, null, ChildAbuseFilter.defaults(), dir.resolve("index"));
+            ClientState client = client(1);
+            for (int i = 0; i < 50; i++) {
+                index.addFile(publishedBy(String.format("%032x", i + 1), "linux part" + i + ".iso", client));
+            }
+            index.refresh();
+            Thread leaving = new Thread(() -> {
+                Thread.currentThread().interrupt();
+                index.removeSource(client);
+                index.refresh(); // writes files, each after a check of the lock
+                assertTrue(Thread.currentThread().isInterrupted(), "the interrupt is kept for the caller");
+            });
+            leaving.start();
+            leaving.join();
+            index.close();
+            try (FileIndex next = new FileIndex(db, null, ChildAbuseFilter.defaults(), dir.resolve("index"))) {
+                assertTrue(next.reused(), "reopened, not rebuilt");
+                assertEquals(50, next.fileCount());
+            }
+        }
+    }
+
+    @Test
+    void theIndexClosesFromAnInterruptedThread(@TempDir Path dir) throws Exception {
+        try (DatabaseManager db = new DatabaseManager(dir.resolve("db").toString())) {
+            FileIndex index = new FileIndex(db, null, ChildAbuseFilter.defaults(), dir.resolve("index"));
+            index.addFile(file("0123456789abcdef0123456789abcdef", "linux.iso", 3));
+            Thread.currentThread().interrupt();
+            index.close();
+            assertTrue(Thread.interrupted(), "put back after the close");
+            try (FileIndex next = new FileIndex(db, null, ChildAbuseFilter.defaults(), dir.resolve("index"))) {
+                assertTrue(next.reused(), "reopened, not rebuilt");
+            }
+        }
+    }
+
+    /** The clients leaving when the server stops are taken out by the close, their files keep the reported count. */
+    @Test
+    void theOnlineSourcesLeaveWithTheClose(@TempDir Path dir) throws Exception {
+        String alone = "0123456789abcdef0123456789abcdef", reported = "fedcba9876543210fedcba9876543210";
+        try (DatabaseManager db = new DatabaseManager(dir.resolve("db").toString())) {
+            FileIndex index = new FileIndex(db, null, ChildAbuseFilter.defaults(), dir.resolve("index"));
+            index.addFile(file(reported, "linux two.iso", 2));
+            List<ClientState> clients = new java.util.ArrayList<>();
+            for (int i = 1; i <= 5; i++) {
+                ClientState client = client(i);
+                clients.add(client);
+                index.addFile(publishedBy(alone, "linux one.iso", client));
+                index.addFile(publishedBy(reported, "linux two.iso", client));
+            }
+            assertEquals(List.of(5, 5), index.searchComplex(LINUX, 10).stream().map(FileMetadata::sourceCount).toList());
+            index.prepareClose();
+            for (ClientState client : clients) index.removeSource(client);
+            index.close();
+            try (FileIndex next = new FileIndex(db, null, ChildAbuseFilter.defaults(), dir.resolve("index"))) {
+                assertTrue(next.reused(), "reopened, not rebuilt");
+                List<FileMetadata> found = next.searchComplex(LINUX, 10);
+                assertEquals(List.of(reported, alone), hashes(found));
+                assertEquals(List.of(2, 0), found.stream().map(FileMetadata::sourceCount).toList());
+            }
+        }
+    }
+
+    /** The threads that find too many writes waiting at the same time share one refresh. */
+    @Test
+    void theClientsLeavingTogetherShareARefresh() throws Exception {
+        try (FileIndex index = new FileIndex(null)) {
+            index.refreshEvery(3_600_000); // no other refresh during the test
+            int clients = 1_000, files = 5 * FileIndex.MAX_UNREFRESHED / clients;
+            List<ClientState> leaving = new java.util.ArrayList<>();
+            for (int c = 0; c < clients; c++) {
+                ClientState client = client(c + 1);
+                leaving.add(client);
+                List<FileMetadata> published = new java.util.ArrayList<>();
+                for (int f = 0; f < files; f++) {
+                    published.add(publishedBy(String.format("%032x", c * files + f + 1), "linux.iso", client));
+                }
+                index.addFiles(published);
+            }
+            index.refresh();
+            long before = index.refreshCount();
+            try (var threads = ServerThreads.clientExecutor()) {
+                for (ClientState client : leaving) threads.submit(() -> index.removeSource(client));
+            }
+            long refreshes = index.refreshCount() - before;
+            assertTrue(refreshes >= 1 && refreshes <= 5, "one per " + FileIndex.MAX_UNREFRESHED + " writes: " + refreshes);
+        }
+    }
 }

@@ -130,6 +130,8 @@ public class FileIndex implements AutoCloseable {
     private static final Sort BY_SOURCES = new Sort(new SortField(SOURCES, SortField.Type.LONG, true));
     /** Writes kept for the lookups beyond which the index is refreshed at once, whatever the refresh period. */
     static final int MAX_UNREFRESHED = 20_000;
+    /** Files between two progress lines while the index is built from the database. */
+    private static final int LOAD_LOG_STEP = 1_000_000;
     /** Database stat holding the token of the last clean close of the index ({@link #close}). */
     static final String INDEX_TOKEN_STAT = "file_index_token";
     /** Commit data of the index: its format, the token of its clean close, the keywords its files were checked with. */
@@ -158,6 +160,8 @@ public class FileIndex implements AutoCloseable {
     /** The writes of {@link #pending} a running refresh makes visible, looked up until it ends. */
     private volatile Map<String, Object> refreshing = Map.of();
     private final Object refreshLock = new Object();
+    /** Refreshes that had writes to make visible, since the start. */
+    private final AtomicLong refreshes = new AtomicLong();
     /** The writes of a file are made one at a time: the lookup of its state and its write go together. */
     private final Object[] stripes = new Object[64];
     /** Indexed files: read without any lock (admin, metrics, full index). */
@@ -187,6 +191,8 @@ public class FileIndex implements AutoCloseable {
      */
     private volatile long refreshMillis;
     private volatile boolean closed;
+    /** The server is stopping ({@link #prepareClose}): the clients leaving are taken out by {@link #close} together. */
+    private volatile boolean closing;
     /** Whether the index is on disk, to be reopened by the next start. */
     private final boolean onDisk;
     /** Whether the index of the last run was reopened instead of rebuilt. */
@@ -291,7 +297,8 @@ public class FileIndex implements AutoCloseable {
         String keywords = String.valueOf(abuseFilter.fingerprint());
         boolean reopen = false;
         try {
-            opened = path == null ? new ByteBuffersDirectory() : FSDirectory.open(Files.createDirectories(path));
+            opened = path == null ? new ByteBuffersDirectory()
+                    : FSDirectory.open(Files.createDirectories(path), InterruptSafeLockFactory.INSTANCE);
             reopen = path != null && db != null && matchesDatabase(opened, db, keywords);
             try {
                 opening = new IndexWriter(opened, writerConfig(reopen));
@@ -487,7 +494,9 @@ public class FileIndex implements AutoCloseable {
             if (!(Md4Set.parse(id) == null ? seenOthers.add(id) : seen.add(id))) return;
             try {
                 writer.addDocument(document(meta.indexed(), meta.sourceCount()));
-                indexedFiles.incrementAndGet();
+                int count = indexedFiles.incrementAndGet();
+                // The ports open after it, which takes tens of minutes with tens of millions of files
+                if (count % LOAD_LOG_STEP == 0) log.info("Building the file index: {} files so far", count);
             } catch (IOException e) {
                 failure[0] = e;
             }
@@ -552,6 +561,7 @@ public class FileIndex implements AutoCloseable {
             } finally {
                 lock.unlockWrite(stamp);
             }
+            refreshes.incrementAndGet();
             try {
                 searchers.maybeRefreshBlocking();
             } catch (IOException e) {
@@ -571,6 +581,18 @@ public class FileIndex implements AutoCloseable {
         // Only source counts changed: the cached searches still hold the right files, their counts at most one refresh
         // period late (refreshMillis). Without a refresh period, every write empties the cache.
         if (documents || refreshMillis == 0) invalidateSearchCache();
+    }
+
+    /**
+     * After a write: refreshes the index once {@link #MAX_UNREFRESHED} writes wait for it. The threads that find it so
+     * at the same time wait for one refresh, not for one each: with thousands of clients leaving together, a refresh
+     * per client of a large index lasted longer than the server waits for them when it stops (#167).
+     */
+    private void refreshIfFull() {
+        if (pending.size() <= MAX_UNREFRESHED) return;
+        synchronized (refreshLock) {
+            if (pending.size() > MAX_UNREFRESHED) refresh();
+        }
     }
 
     /** Empties the search cache; a search read from the index before is not cached afterwards. */
@@ -856,7 +878,7 @@ public class FileIndex implements AutoCloseable {
                 lock.unlockRead(stamp);
             }
         }
-        if (pending.size() > MAX_UNREFRESHED) refresh();
+        refreshIfFull();
         invalidateSearchCache();
         return renamed;
     }
@@ -953,6 +975,7 @@ public class FileIndex implements AutoCloseable {
         synchronized (stripe(id)) {
             long stamp = lock.readLock();
             try {
+                if (closed) return null; // a client still publishing while the server stops
                 FileMetadata existing = stored(id);
                 if (existing == null && full) {
                     refusedFull.increment();
@@ -1023,7 +1046,7 @@ public class FileIndex implements AutoCloseable {
                 lock.unlockRead(stamp);
             }
         }
-        if (pending.size() > MAX_UNREFRESHED) refresh();
+        refreshIfFull();
         // The database keeps the reported count only: the online sources leave with their clients
         if (isNewHash) {
             newFilesBySource.computeIfAbsent(source, k -> new LongAdder()).increment();
@@ -1092,6 +1115,7 @@ public class FileIndex implements AutoCloseable {
         boolean indexed = !relaying(); // relay mode: the index is not written, only the online sources are kept
         boolean lowered = false;
         for (String hash : client.publishedHashes()) {
+            if (closing) return; // every client leaves: close() lowers the counts of all the files at once
             String id = id(hash);
             synchronized (stripe(id)) {
                 ConcurrentHashMap<String, ClientState> live = liveSources.get(id);
@@ -1107,7 +1131,7 @@ public class FileIndex implements AutoCloseable {
             }
         }
         client.publishedHashes().clear();
-        if (lowered && pending.size() > MAX_UNREFRESHED) refresh();
+        if (lowered) refreshIfFull();
     }
 
     /**
@@ -1158,7 +1182,7 @@ public class FileIndex implements AutoCloseable {
                 lock.unlockRead(stamp);
             }
         }
-        if (pending.size() > MAX_UNREFRESHED) refresh();
+        refreshIfFull();
         invalidateSearchCache();
         if (db != null) {
             sealPendingWrites();
@@ -1316,7 +1340,7 @@ public class FileIndex implements AutoCloseable {
                 }
             }
         }
-        if (pending.size() > MAX_UNREFRESHED) refresh();
+        refreshIfFull();
         persist(writes);
         return reset;
     }
@@ -2030,6 +2054,11 @@ public class FileIndex implements AutoCloseable {
         return indexedFiles.get();
     }
 
+    /** Refreshes that had writes to make visible, for the tests. */
+    long refreshCount() {
+        return refreshes.get();
+    }
+
     /** The lock a refresh takes against the writes of the index, for the tests. */
     StampedLock indexLock() {
         return lock;
@@ -2232,6 +2261,14 @@ public class FileIndex implements AutoCloseable {
     }
 
     /**
+     * To be called when the server starts to stop, before its clients are disconnected: from then on
+     * {@link #removeSource} leaves the online sources to {@link #close}, which takes them all out in one pass.
+     */
+    public void prepareClose() {
+        closing = true;
+    }
+
+    /**
      * Closes the index. On disk, it records the same new token in the index and in the database, for the next start
      * to reopen it, unless the database could not all be read: to be called once the database writes are done (the
      * persistence executor drained).
@@ -2253,9 +2290,14 @@ public class FileIndex implements AutoCloseable {
         }
         ScheduledExecutorService scheduler = refresher;
         if (scheduler != null) scheduler.shutdownNow();
+        // An interrupt of the stopping thread would fail the commit: put back at the end
+        boolean interrupted = Thread.interrupted();
+        // The writes under way end first; a later one finds the index closed
+        long stamp = lock.writeLock();
         try {
             searchers.close();
             if (recordToken && onDisk && db != null && complete) {
+                lowerOnlineCounts();
                 long token;
                 do {
                     token = java.util.concurrent.ThreadLocalRandom.current().nextLong();
@@ -2269,6 +2311,23 @@ public class FileIndex implements AutoCloseable {
             directory.close();
         } catch (IOException | RuntimeException e) {
             log.warn("Closing the file index: {}", e.toString());
+        } finally {
+            lock.unlockWrite(stamp);
+            if (interrupted) Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Brings the count of the files that still have online sources back to the reported one, as {@link #removeSource}
+     * does: the next start reopens the index without any of them. Called with the lock held for writing.
+     */
+    private void lowerOnlineCounts() throws IOException {
+        if (relaying()) return; // relay mode: the online sources never raised the counts of the index
+        for (Map.Entry<String, ConcurrentHashMap<String, ClientState>> file : liveSources.entrySet()) {
+            int reported = remoteCounts.getOrDefault(file.getKey(), 0);
+            if (file.getValue().size() > reported) {
+                writer.updateNumericDocValue(new Term(ID, file.getKey()), SOURCES, reported);
+            }
         }
     }
 }
