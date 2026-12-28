@@ -327,7 +327,7 @@ public final class NatCallbackService {
         return transport;
     }
 
-    /** The session of {@code lowId}, if it opted in. */
+    /** The session of {@code lowId}, if any: opted in to the callback ({@link Session#lugdunum}) or hole punch only. */
     Session session(long lowId) {
         return sessions.get(lowId);
     }
