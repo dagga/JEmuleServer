@@ -65,12 +65,15 @@ public final class FileTypes {
         return type == null ? "" : type;
     }
 
-    /** Normalizes a received FT_FILETYPE tag (integer or string) to its string form; "" if unknown. */
+    /** Longest type taken from a tag: eMule's have 15 characters at most, and a search result must hold it. */
+    public static final int MAX_LENGTH = 64;
+
+    /** Normalizes a received FT_FILETYPE tag (integer or string) to its string form; "" if unknown or oversized. */
     public static String fromTag(Tag tag) {
         if (tag.isInt()) {
             String s = fromId(tag.unsignedValue());
             return s == null ? "" : s;
         }
-        return tag.value() instanceof String s ? s : "";
+        return tag.value() instanceof String s && s.length() <= MAX_LENGTH ? s : "";
     }
 }

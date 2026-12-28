@@ -103,23 +103,40 @@ public record FileMetadata(
                 || (id >= (SearchQuery.ID_MEDIA_ARTIST & 0xFF) && id <= (SearchQuery.ID_MEDIA_CODEC & 0xFF));
     }
 
-    /** This file with only the tags the index keeps, their names shared ({@link Tag#idName}). */
+    private static final int SOURCES_BIT = 1;
+
+    /** The bit of a tag the index keeps, one per name; 0 for the others. */
+    private static int indexedBit(Tag tag) {
+        if (!isIndexedTag(tag.name())) return 0;
+        int id = tag.name().charAt(0);
+        if (id == (SearchQuery.ID_SOURCES & 0xFF)) return SOURCES_BIT;
+        if (id == (SearchQuery.ID_FILERATING & 0xFF)) return 2;
+        return 4 << (id - (SearchQuery.ID_MEDIA_ARTIST & 0xFF));
+    }
+
+    /** This file with only the tags the index keeps, the first of each name, their names shared ({@link Tag#idName}). */
     public FileMetadata indexed() {
         if (tags == null || tags.isEmpty()) return this;
-        if (tags instanceof CompactTags compact ? compact.retainedIndexed() : allIndexed(tags)) return this;
+        if (tags instanceof CompactTags compact ? compact.retainedIndexed() : allIndexed(tags, 0)) return this;
         List<Tag> kept = new java.util.ArrayList<>(2);
+        int seen = 0;
         for (Tag tag : tags) {
-            if (isIndexedTag(tag.name())) kept.add(new Tag(tag.type(), Tag.idName(tag.name().charAt(0)), tag.value()));
+            int bit = indexedBit(tag);
+            if (bit == 0 || (seen & bit) != 0) continue;
+            seen |= bit;
+            kept.add(new Tag(tag.type(), Tag.idName(tag.name().charAt(0)), tag.value()));
         }
         List<Tag> indexedTags = List.copyOf(kept);
         return sources == NO_SOURCES ? withoutSources(hash, name, size, type, indexedTags)
                 : new FileMetadata(hash, name, size, type, indexedTags, sources);
     }
 
-    /** Whether every tag is kept by the index, under its shared name. */
-    private static boolean allIndexed(List<Tag> tags) {
+    /** Whether every tag is kept by the index, under its shared name; {@code seen}: the bits of the tags before. */
+    private static boolean allIndexed(List<Tag> tags, int seen) {
         for (Tag tag : tags) {
-            if (!isIndexedTag(tag.name()) || tag.name() != Tag.idName(tag.name().charAt(0))) return false;
+            int bit = indexedBit(tag);
+            if (bit == 0 || (seen & bit) != 0 || tag.name() != Tag.idName(tag.name().charAt(0))) return false;
+            seen |= bit;
         }
         return true;
     }
@@ -227,7 +244,7 @@ public record FileMetadata(
 
         /** Whether the other tags are all kept by the index, without building the source count tag. */
         private boolean retainedIndexed() {
-            return allIndexed(Arrays.asList(retainedTags));
+            return allIndexed(Arrays.asList(retainedTags), SOURCES_BIT);
         }
     }
 }
