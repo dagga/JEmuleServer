@@ -35,6 +35,12 @@ public interface ClientContext {
         Socket socket = getSocket();
         return server != null && socket != null && server.isPeerServer(socket.getInetAddress());
     }
+    /** Whether the client connects from an address of {@code relayClients}, see {@link Server#isRelayClient}. */
+    default boolean isFromRelayClient() {
+        Server server = getServer();
+        Socket socket = getSocket();
+        return server != null && socket != null && server.isRelayClient(socket.getInetAddress());
+    }
     default KadSearchBridge getKadSearchBridge() {
         return getServer() != null ? getServer().getKadSearchBridge() : null;
     }
